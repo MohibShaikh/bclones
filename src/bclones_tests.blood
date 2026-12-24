@@ -1,0 +1,85 @@
+namespace bclones
+
+priv fn words(xs: [str]) -> Vec<std.bytes.Bytes> {
+    let v: Vec<std.bytes.Bytes> = []
+    for i in 0..xs.len { v.push(copy_bytes(xs[i])) }
+    v
+}
+
+test "sizes" {
+    assert (parse_size("10") ?? 0u64) == 10u64
+    assert (parse_size("4KiB") ?? 0u64) == 4096u64
+    assert (parse_size("2 mb") ?? 0u64) == 2_000_000u64
+    assert parse_size("x").is_none()
+    assert (parse_size("1.5k") ?? 0u64) == 1500u64
+    assert (parse_size("0.5 KiB") ?? 0u64) == 512u64
+    assert (parse_size("2.25TB") ?? 0u64) == 2_250_000_000_000u64
+    assert parse_size("1.").is_none()
+    assert parse_size("99999999999TB").is_none()
+}
+
+test "human sizes" {
+    assert human(0u64) == "0 B"
+    assert human(999u64) == "999 B"
+    assert human(20_000u64) == "20.0 KB"
+    assert human(999_949u64) == "999.9 KB"
+    assert human(999_950u64) == "1.0 MB"
+    assert human(1_550_000u64) == "1.6 MB"
+}
+
+test "options" {
+    let o = parse(words(["group", "-A.", "-s4k", "--format=json", "-n", "2", "a", "--", "-b"]))?
+    assert o.no_ignore && o.hidden && o.min == 4000u64 && o.rf == 2u64 && o.format is .Json && o.paths.len() == 2u64
+}
+
+test "an unsupported option is refused" {
+    let refused: bool = try { let _ = parse(words(["group", "--transform", "cat", "a"]))?; false } catch { Fault.Usage { .. } => true, _ => false }
+    assert refused
+}
+
+test "escaping" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_escaped(mut b, b"a\n\\\xff\xc3\xbc")
+    assert std.bytes.eq(b.view_of(), "a\\n\\\\\\xFFü")
+}
+
+test "one changed bit changes both halves of the hash" (seed: u64, mut random: std.Tape) {
+    let n: u64 = random.pick(300u64) + 1u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.zeroed(n)
+    for i in 0..n { b.set(i, random.pick(256u64).to_u8()) }
+    let a: Digest = hash128(b.view_of())
+    let at: u64 = random.pick(n)
+    b.set(at, b.byte(at) ^ (1u8 << random.pick(8u64).to_u8()))
+    let c: Digest = hash128(b.view_of())
+    assert a.hi != c.hi && a.lo != c.lo
+}
+
+test "hash in blocks equals hash at once, and length counts" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.zeroed(1000u64)
+    let h: Hash128 = Hash128.new()
+    h.update(b.view_range(0u64, 640u64))
+    h.update(b.view_range(640u64, 1000u64))
+    assert h.finish() == hash128(b.view_of())
+    assert !(hash128(b.view_range(0u64, 999u64)) == hash128(b.view_of()))
+}
+
+test "the hash is BLAKE3" {
+    // From the BLAKE3 test vectors: no input, and the bytes 0, 1, 2.
+    assert hash128(b"") == Digest { hi: 0xaf1349b9f5f9a1a6u64, lo: 0xa0404dea36dcc949u64 }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..3u64 { b.push_byte(i.to_u8()) }
+    assert hash128(b.view_of()) == Digest { hi: 0xe1be4d7a8ab5560au64, lo: 0xa4199eea339849bau64 }
+}
+
+test "a block that once wiped the old hash" {
+    let a: std.bytes.Bytes = std.bytes.Bytes.zeroed(128u64)
+    a.put_u64_le(64u64, 0xa0761d6478bd642fu64)
+    let b: std.bytes.Bytes = a.clone()
+    b.set(0u64, 1u8)
+    assert !(hash128(a.view_of()) == hash128(b.view_of()))
+}
+
+test "patterns that bclones reads itself" {
+    assert plain_glob("*.log") && plain_glob("a-b *")
+    for g in ["", "a?", "**", "@(a|b)", "{a,b}", "[ab]", "!x", "a/b", "ü", "\\\\*", "+(x)"] { assert !plain_glob(g) }
+}

@@ -1,0 +1,13 @@
+/// `bclones`: finds duplicate files, with the options and report formats of `fclones group`.
+Package {
+    name: "bclones"
+    src: "src"
+    // Blood changes often, so one compiler version is pinned.
+    toolchain: "0.0.22"
+    entry: "bclones.main"
+    deps: [Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["bclones_pass_on", "bclones_open_files"]
+        common: Link { c_sources: ["src/pass_on.c"] }
+    }
+}

@@ -1,0 +1,44 @@
+/// 128-bit content hash: the first half of BLAKE3, which nobody knows how to make collide.
+namespace bclones
+
+@derive(Copy, Eq)
+pub struct Digest { hi: u64, lo: u64 }
+
+pub const ZERO_DIGEST: Digest = Digest { hi: 0u64, lo: 0u64 }
+
+pub struct Hash128 { priv h: std.hash.Blake3 }
+
+pub fn Hash128.new() -> Hash128 { Hash128 { h: std.hash.Blake3.new() } }
+
+pub fn Hash128.update(mut h: Hash128, bytes: [u8]) { h.h.update(bytes) }
+
+pub fn Hash128.finish(h: Hash128) -> Digest { digest_of(h.h.finish()) }
+
+priv fn digest_of(d: [u8; 32]) -> Digest {
+    // Big-endian, so that a report shows the digits that b3sum starts with, for files up to CHUNK.
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    for i in 0..8u64 {
+        hi = (hi << 8u64) | d[i].to_u64()
+        lo = (lo << 8u64) | d[i + 8u64].to_u64()
+    }
+    Digest { hi, lo }
+}
+
+pub fn hash128(bytes: [u8]) -> Digest { digest_of(std.hash.blake3(bytes)) }
+
+/// Digest of a file cut into chunks: the hash of its chunks' digests, or the only chunk's own.
+pub fn combine(parts: [Digest]) -> Digest {
+    if parts.len == 1u64 { return parts[0u64] }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(parts.len * 16u64)
+    for i in 0..parts.len {
+        b.push_u64_le(parts[i].hi)
+        b.push_u64_le(parts[i].lo)
+    }
+    hash128(b.view_of())
+}
+
+pub fn digest_cmp(a: Digest, b: Digest) -> Ordering {
+    if a.hi < b.hi { .Less } else if a.hi > b.hi { .Greater }
+    else if a.lo < b.lo { .Less } else if a.lo > b.lo { .Greater } else { .Equal }
+}

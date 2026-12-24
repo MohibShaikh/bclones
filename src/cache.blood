@@ -1,0 +1,164 @@
+/// Remembered hashes. A file whose device, inode, size, modification time and change time are all
+/// the same as before isn't opened again. The cache is one flat file, sorted like the node list,
+/// so a scan reads it once from front to back. It holds no names or paths.
+namespace bclones
+
+/// Changes whenever the hash, `WHOLE`, `EDGE`, `CHUNK` or the layout does.
+priv const MAGIC: u64 = 0x3230_6573_6e6c_6362u64
+priv const HEAD: u64 = 40u64
+priv const REC: u64 = 80u64
+/// Files changed this recently aren't remembered: a second change could leave the times as they are.
+priv const SETTLE_NS: i64 = 3_000_000_000i64
+/// Entries that no scan has met for this many days are dropped.
+priv const KEEP_DAYS: u32 = 90u32
+
+pub const HAS_EDGE: u32 = 1u32
+pub const HAS_FULL: u32 = 2u32
+
+@derive(Copy)
+pub struct CacheRec { size: u64, dev: u64, ino: u64, mtime: i64, ctime: i64, day: u32, flags: u32, edge: Digest, full: Digest }
+
+pub fn CacheRec.of(f: FileRec, day: u32) -> CacheRec {
+    CacheRec { size: f.size, dev: f.dev, ino: f.ino, mtime: f.mtime, ctime: f.ctime, day, flags: 0u32, edge: ZERO_DIGEST, full: ZERO_DIGEST }
+}
+
+/// The order of the node list: largest first, then inode and device.
+@inline
+pub fn cache_cmp(a: CacheRec, b: CacheRec) -> Ordering {
+    if a.size != b.size { return u64_cmp(b.size, a.size) }
+    if a.ino != b.ino { return u64_cmp(a.ino, b.ino) }
+    u64_cmp(a.dev, b.dev)
+}
+
+/// The cache file as read. Anything unexpected in it makes it empty, never wrong.
+pub struct Cache { priv raw: Vec<u8>, count: u64 }
+
+pub fn Cache.empty() -> Cache { Cache { raw: [], count: 0u64 } }
+
+pub fn Cache.from_bytes(move raw: Vec<u8>) -> Cache {
+    let ok: bool = {
+        let b: [u8] = raw.view_of()
+        if b.len < HEAD || std.bytes.load_u64_le(b, 0u64) != MAGIC { false }
+        else {
+            let n: u64 = std.bytes.load_u64_le(b, 8u64)
+            if n > (b.len - HEAD) / REC || HEAD + n * REC != b.len { false }
+            else {
+                let d: Digest = hash128(b[HEAD..b.len])
+                d.hi == std.bytes.load_u64_le(b, 24u64) && d.lo == std.bytes.load_u64_le(b, 32u64)
+            }
+        }
+    }
+    if !ok { return Cache.empty() }
+    let count: u64 = (raw.len() - HEAD) / REC
+    Cache { raw, count }
+}
+
+pub fn Cache.at(c: Cache, i: u64) -> CacheRec {
+    let b: [u8] = c.raw.view_of()
+    let o: u64 = HEAD + i * REC
+    let w: u64 = std.bytes.load_u64_le(b, o + 40u64)
+    CacheRec {
+        size: std.bytes.load_u64_le(b, o), dev: std.bytes.load_u64_le(b, o + 8u64), ino: std.bytes.load_u64_le(b, o + 16u64),
+        mtime: std.bytes.load_u64_le(b, o + 24u64).to_i64(), ctime: std.bytes.load_u64_le(b, o + 32u64).to_i64(),
+        day: w.to_u32(), flags: (w >> 32u64).to_u32(),
+        edge: Digest { hi: std.bytes.load_u64_le(b, o + 48u64), lo: std.bytes.load_u64_le(b, o + 56u64) },
+        full: Digest { hi: std.bytes.load_u64_le(b, o + 64u64), lo: std.bytes.load_u64_le(b, o + 72u64) },
+    }
+}
+
+/// Fills in what the cache knows about `recs`, which must be in `cache_cmp` order.
+pub fn Cache.fill(c: Cache, mut recs: Vec<CacheRec>) {
+    let k: u64 = 0u64
+    let b: [u8] = c.raw.view_of()
+    for i in 0..recs.len() {
+        let size: u64 = recs[i].size
+        let ino: u64 = recs[i].ino
+        // Skips on size and inode alone, which is nearly always enough.
+        while k < c.count {
+            let s: u64 = std.bytes.load_u64_le(b, HEAD + k * REC)
+            if s < size { break }
+            if s == size {
+                let n: u64 = std.bytes.load_u64_le(b, HEAD + k * REC + 16u64)
+                if n > ino || (n == ino && !(cache_cmp(c.at(k), recs[i]) is .Less)) { break }
+            }
+            k += 1u64
+        }
+        if k == c.count { return }
+        let old: CacheRec = c.at(k)
+        if old.size == recs[i].size && old.dev == recs[i].dev && old.ino == recs[i].ino && old.mtime == recs[i].mtime && old.ctime == recs[i].ctime {
+            recs[i].flags = old.flags
+            recs[i].edge = old.edge
+            recs[i].full = old.full
+        }
+    }
+}
+
+priv fn push_rec(mut out: std.bytes.Bytes, r: CacheRec) {
+    out.push_u64_le(r.size); out.push_u64_le(r.dev); out.push_u64_le(r.ino)
+    out.push_u64_le(r.mtime.to_u64()); out.push_u64_le(r.ctime.to_u64())
+    out.push_u64_le(r.day.to_u64() | (r.flags.to_u64() << 32u64))
+    out.push_u64_le(r.edge.hi); out.push_u64_le(r.edge.lo); out.push_u64_le(r.full.hi); out.push_u64_le(r.full.lo)
+}
+
+/// The new cache file: `recs` over what `c` had. `now` is the wall clock from before the scan.
+pub fn Cache.merged(c: Cache, recs: [CacheRec], now: i64, today: u32) -> std.bytes.Bytes {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(HEAD + (c.count + recs.len) * REC)
+    for _ in 0..5u64 { body.push_u64_le(0u64) }
+    let n: u64 = 0u64
+    let k: u64 = 0u64
+    for i in 0..(recs.len + 1u64) {
+        while k < c.count {
+            let old: CacheRec = c.at(k)
+            let o: Ordering = if i == recs.len { Ordering.Less } else { cache_cmp(old, recs[i]) }
+            if o is .Greater { break }
+            k += 1u64
+            if o is .Equal { continue }
+            if old.day + KEEP_DAYS >= today { push_rec(mut body, old); n += 1u64 }
+        }
+        if i == recs.len { break }
+        let r: CacheRec = recs[i]
+        if r.flags != 0u32 && r.ctime <= now - SETTLE_NS { push_rec(mut body, r); n += 1u64 }
+    }
+    let d: Digest = hash128(body.view_range(HEAD, body.len()))
+    body.put_u64_le(0u64, MAGIC); body.put_u64_le(8u64, n); body.put_u64_le(16u64, today.to_u64())
+    body.put_u64_le(24u64, d.hi); body.put_u64_le(32u64, d.lo)
+    body
+}
+
+/// The day the file was last written, to refresh the entries' days now and then.
+pub fn Cache.day(c: Cache) -> u32 { if c.count == 0u64 { 0u32 } else { std.bytes.load_u64_le(c.raw.view_of(), 16u64).to_u32() } }
+
+/// Folder of the cache file, or nothing when the environment names none.
+pub fn cache_dir() -> Option<str> needs { std.sys.Env } {
+    let x: str = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if x.starts_with("/") { return .Some("$x/bclones") }
+    let h: str = std.sys.Env.var("HOME") ?? ""
+    if h.starts_with("/") { .Some("$h/.cache/bclones") } else { .None }
+}
+
+pub fn Cache.load(dir: str) -> Cache needs { std.sys.Fs } {
+    try { Cache.from_bytes(move std.sys.Fs.read("$dir/hashes")?) } catch { _ => Cache.empty() }
+}
+
+/// Adds `recs` to the cache file. It is read again under a lock, because another scan may have
+/// added to it since this one began.
+pub fn save_cache(dir: str, recs: [CacheRec], now: i64, today: u32) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let lock: i32 = try { std.os.into_raw(move std.os.open("$dir/lock", std.os.O_RDWR | std.os.O_CREAT, 0o600u32)?) } catch { std.os.Errno { code } => fail std.sys.io_of(code, "$dir/lock") }
+    let held: std.os.Fd = std.os.from_raw(lock)
+    // Closing it lets the next one in.
+    defer std.os.close_quiet(move held)
+    // Waits ten seconds at most: the cache only saves time.
+    let tries: u64 = 0u64
+    loop {
+        let code: i32 = try { std.os.flock(held, std.os.FlockMode.ExclusiveNonBlocking)?; 0i32 } catch { std.os.Errno { code } => code }
+        if code == 0i32 { break }
+        if tries == 200u64 { fail std.sys.io_of(code, "$dir/lock") }
+        tries += 1u64
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
+    }
+    let data: std.bytes.Bytes = Cache.load(dir).merged(recs, now, today)
+    let f: std.sys.AtomicFile = std.sys.AtomicFile.create("$dir/hashes", 0o600u32)?
+    try { f.write_all(data.view_of())? } catch { e => { std.sys.AtomicFile.abort(move f); fail e } }
+    std.sys.AtomicFile.commit(move f)?
+}

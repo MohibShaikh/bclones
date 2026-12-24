@@ -1,0 +1,241 @@
+/// Parallel directory walk. Workers keep their own stack of directories and hand the oldest ones
+/// to idle workers. Files land in per-worker slabs, so a file costs one record and its name.
+namespace bclones
+
+@derive(Copy)
+pub struct FileRec {
+    size: u64,
+    dev: u64,
+    ino: u64,
+    name_off: u64,
+    name_len: u32,
+    dir: u32,
+    worker: u32,
+    root: u32,
+    mtime: i64,
+    ctime: i64,
+    nlink: u32,
+    /// 512-byte blocks on disk.
+    blocks: u64,
+}
+
+@derive(Copy)
+pub struct Span { off: u64, len: u64 }
+
+pub struct ScanOut {
+    dir_bytes: std.bytes.Bytes,
+    dirs: Vec<Span>,
+    names: std.bytes.Bytes,
+    files: Vec<FileRec>,
+    warnings: std.bytes.Bytes,
+    seen: u64,
+}
+
+pub fn ScanOut.new() -> ScanOut {
+    ScanOut { dir_bytes: std.bytes.Bytes.new(), dirs: [], names: std.bytes.Bytes.new(), files: [], warnings: std.bytes.Bytes.new(), seen: 0u64 }
+}
+
+pub struct Job {
+    path: std.bytes.Bytes,
+    /// Length of the root's path: ignore rules see paths relative to it.
+    base: u64,
+    depth: u32,
+    root: u32,
+    dev: u64,
+    /// The ignore files that count here, from the global one down to this folder. As in fclones, each one counts by itself:
+    /// a `!` line can't take back what a file further up ignores.
+    ignores: Vec<IgnoreFile> = [],
+    pkg: u8 = OUTSIDE,
+}
+
+/// With `ScanCfg.packages`: where a folder is, seen from `node_modules`.
+pub const OUTSIDE: u8 = 0u8
+pub const INSIDE: u8 = 1u8
+
+@derive(Copy)
+pub struct ScanCfg {
+    depth: u64,
+    hidden: bool,
+    no_ignore: bool,
+    one_fs: bool,
+    min: u64,
+    max: u64,
+    /// Only files below a `node_modules` folder.
+    packages: bool = false,
+}
+
+pub fn warn(mut out: std.bytes.Bytes, what: str, path: [u8], code: i32) {
+    let kind: std.sys.IoKind = std.sys.io_of(code, "").kind
+    out.push_str("bclones: $what ")
+    push_escaped(mut out, path)
+    out.push_str(": $kind\n")
+}
+
+/// What a scan asks about a file: `STATX_LITE` with both times.
+pub const STAT_MASK: u32 = std.os.STATX_LITE_MTIME | 128u32
+
+pub fn stx_mtime(s: std.os.StatxBuf) -> i64 { s.mtime_sec * 1_000_000_000i64 + s.mtime_nsec.to_i64() }
+pub fn stx_ctime(s: std.os.StatxBuf) -> i64 { s.ctime_sec * 1_000_000_000i64 + s.ctime_nsec.to_i64() }
+
+/// Whether a file name passes `--name`. `parse` lets only `*` and plain characters through.
+pub fn name_kept(names: Vec<str>, name: [u8]) -> bool {
+    for i in 0..names.len() { if walk.glob_at_bytes(names[i], name, walk.CaseMode.Sensitive) { return true } }
+    names.len() == 0u64
+}
+
+pub fn stx_dev(s: std.os.StatxBuf) -> u64 { (s.dev_major.to_u64() << 32u64) | s.dev_minor.to_u64() }
+
+priv fn join_into(mut out: std.bytes.Bytes, dir: [u8], name: [u8]) {
+    out.clear()
+    out.push_bytes(dir)
+    if dir.len > 0u64 && dir[dir.len - 1u64] != '/' { out.push_byte('/') }
+    out.push_bytes(name)
+}
+
+priv const STAT_FLAGS: i32 = std.os.AT_SYMLINK_NOFOLLOW | std.os.AT_STATX_DONT_SYNC
+
+priv struct Scratch {
+    dent: std.bytes.Bytes,
+    names: std.bytes.Bytes,
+    items: Vec<walk.RawDirItem>,
+    stx: std.os.StatxBuf,
+    path: std.bytes.Bytes,
+    states: States,
+}
+
+priv const NO_FILE: i32 = -1i32
+
+/// Reads a regular file. Answers an errno, 0, or `NO_FILE`.
+pub fn read_file_at(dir: std.os.DirFd, name: [u8], mut out: std.bytes.Bytes) -> i32 needs { std.os.Libc } {
+    try {
+        let fd: std.os.Fd = dir.open_at_bytes(name, std.os.O_RDONLY | std.os.O_NONBLOCK, 0u32)?
+        defer std.os.close_quiet(move fd)
+        if !(std.sys.stat_meta(fd.fstat()?).kind is .File) { return NO_FILE }
+        while out.read_from_fd(fd, 65_536u64)? > 0u64 {}
+        0i32
+    } catch { std.os.Errno { code } => if code == std.os.ENOENT || code == std.os.ELOOP { NO_FILE } else { code } }
+}
+
+priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut sc: Scratch, mut out: ScanOut, mut stack: std.VecDeque<Job>) -> u64
+    needs { std.os.Libc, walk.DarwinBulkSys }
+{
+    let made: u64 = 0u64
+    let code: i32 = try {
+        let dir: std.os.DirFd = std.os.DirFd.open_dir_bytes(job.path.view_of())?
+        defer std.os.DirFd.close_quiet(move dir)
+        if cfg.one_fs {
+            dir.borrow_dir().statx_self(std.os.STATX_LITE, mut sc.stx)?
+            if stx_dev(sc.stx) != job.dev { return 0u64 }
+        }
+        let lc: walk.RawListConfig = walk.RawListConfig { scan_ignore_dots: !cfg.no_ignore, sort_entries: false, files_and_dirs_only: true, drop_hidden: !cfg.hidden, nul_terminate: true }
+        let dots: walk.DirMeta = walk.list_dir_raw(dir, lc, |_n: [u8]| -> bool { true }, mut sc.dent, mut sc.names, mut sc.items)?
+        let full: u64 = job.path.len()
+        if !cfg.no_ignore && (dots.has_gitignore || dots.has_fdignore) {
+            // fclones reads .gitignore, or .fdignore where there is none, in or out of a repository.
+            let data: std.bytes.Bytes = std.bytes.Bytes.new()
+            let bad: i32 = read_file_at(dir, b".gitignore", mut data)
+            if bad == NO_FILE { bad = read_file_at(dir, b".fdignore", mut data) }
+            if bad > 0i32 { warn(mut out.warnings, "can't read the ignore file in", job.path.view_of(), bad) }
+            let own: IgnoreFile = IgnoreFile.parse(data.view_of(), full)
+            if own.rules.len() > 0u64 { job.ignores.push(own) }
+        }
+        let dir_id: u32 = std.u32.MAX
+        out.seen += sc.items.len()
+        for i in 0..sc.items.len() {
+            let it: walk.RawDirItem = sc.items[i]
+            let a: u64 = it.off.to_u64()
+            let e: u64 = a + it.len.to_u64()
+            let is_dir: bool = it.kind is std.sys.FileKind.Dir
+            let pkg: u8 = job.pkg
+            if cfg.packages {
+                let name: [u8] = sc.names.view_range(a, e)
+                if job.pkg == OUTSIDE {
+                    if !is_dir || std.bytes.eq(name, b".git") { continue }
+                    if std.bytes.eq(name, b"node_modules") { pkg = INSIDE }
+                }
+            }
+            if job.ignores.len() > 0u64 {
+                join_into(mut sc.path, job.path.view_of(), sc.names.view_range(a, e))
+                let hit: bool = false
+                for q in 0..job.ignores.len() { if job.ignores[q].ignores(sc.path.view_of(), sc.names.view_range(a, e), is_dir, mut sc.states) { hit = true; break } }
+                if hit { continue }
+            }
+            if is_dir {
+                if job.depth.to_u64() + 1u64 > cfg.depth { continue }
+                let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(full + e - a + 2u64)
+                join_into(mut p, job.path.view_of(), sc.names.view_range(a, e))
+                stack.push_back(Job { path: p, base: job.base, depth: job.depth + 1u32, root: job.root, dev: job.dev, ignores: job.ignores.clone(), pkg })
+                made += 1u64
+                continue
+            }
+            if !name_kept(names, sc.names.view_range(a, e)) { continue }
+            let bad: i32 = try { dir.statx_in(sc.names, a, e - a, STAT_FLAGS, STAT_MASK, mut sc.stx)?; 0i32 } catch { std.os.Errno { code } => code }
+            if bad != 0i32 {
+                join_into(mut sc.path, job.path.view_of(), sc.names.view_range(a, e))
+                warn(mut out.warnings, "can't read", sc.path.view_of(), bad)
+                continue
+            }
+            if (sc.stx.mode & 0xF000u16) != 0x8000u16 || sc.stx.size < cfg.min || sc.stx.size > cfg.max { continue }
+            if dir_id == std.u32.MAX {
+                dir_id = out.dirs.len().to_u32()
+                out.dirs.push(Span { off: out.dir_bytes.len(), len: full })
+                out.dir_bytes.push_bytes(job.path.view_of())
+            }
+            let off: u64 = out.names.len()
+            out.names.push_bytes(sc.names.view_range(a, e))
+            out.files.push(FileRec { size: sc.stx.size, dev: stx_dev(sc.stx), ino: sc.stx.ino, name_off: off, name_len: it.len, dir: dir_id, worker, root: job.root, mtime: stx_mtime(sc.stx), ctime: stx_ctime(sc.stx), nlink: sc.stx.nlink, blocks: sc.stx.blocks })
+        }
+        0i32
+    } catch { std.os.Errno { code } => code }
+    if code != 0i32 { warn(mut out.warnings, "can't read", job.path.view_of(), code) }
+    made
+}
+
+priv fn scan_worker(cfg: ScanCfg, names: Vec<str>, worker: u32, ch: std.sync.Channel<Job>, pending: std.sync.Atomic<u64>, idle: std.sync.Atomic<u64>) -> ScanOut
+    needs { std.os.Libc, walk.DarwinBulkSys }
+{
+    let out: ScanOut = ScanOut.new()
+    let sc: Scratch = Scratch { dent: std.bytes.Bytes.new(), names: std.bytes.Bytes.new(), items: [], stx: std.os.zero_statx(), path: std.bytes.Bytes.new(), states: States.new() }
+    let stack: std.VecDeque<Job> = std.VecDeque.new()
+    loop {
+        let next: Option<Job> = stack.pop_back()
+        if next is .None {
+            let _ = idle.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            next = try { .Some(ch.recv()?) } catch { _ => .None }
+            let _ = idle.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+        }
+        let .Some(job) = move next else { break }
+        let made: u64 = scan_dir(cfg, names, move job, worker, mut sc, mut out, mut stack)
+        // The children are counted before their parent retires, so `pending` can't touch zero early.
+        if made > 0u64 { let _ = pending.fetch_add(made, std.sync.Ordering.AcqRel) }
+        if pending.fetch_sub(1u64, std.sync.Ordering.AcqRel) == 1u64 { std.sync.Channel.close(ch); break }
+        let give: u64 = idle.load(std.sync.Ordering.Acquire)
+        while give > 0u64 && stack.len() > 1u64 {
+            if stack.pop_front() is .Some(j) { let _ = ch.send(move j) }
+            give -= 1u64
+        }
+    }
+    out
+}
+
+pub fn scan(cfg: ScanCfg, names: Vec<str>, move roots: Vec<Job>, threads: u64) -> Vec<ScanOut>
+    needs { std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys }
+{
+    if roots.len() == 0u64 { return [] }
+    let pending: std.sync.Atomic<u64> = std.sync.Atomic.new(roots.len())
+    let idle: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let ch: std.sync.Channel<Job> = std.sync.Channel.unbounded<Job>()
+    for j in move roots { let _ = ch.send(move j) }
+    let outs: Vec<ScanOut> = std.tasks.run_workers<ScanOut>(threads, |k: u64| -> ScanOut {
+        scan_worker(cfg, names, k.to_u32(), ch, pending, idle)
+    })
+    std.sync.Channel.release(move ch)
+    outs
+}
+
+/// Writes the full path of `f` into `out`.
+pub fn path_into(outs: [ScanOut], f: FileRec, mut out: std.bytes.Bytes) {
+    let w: u64 = f.worker.to_u64()
+    let d: Span = outs[w].dirs[f.dir.to_u64()]
+    join_into(mut out, outs[w].dir_bytes.view_range(d.off, d.off + d.len), outs[w].names.view_range(f.name_off, f.name_off + f.name_len.to_u64()))
+}

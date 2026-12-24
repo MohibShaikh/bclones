@@ -1,0 +1,254 @@
+/// `bclones group`: finds equal files, with the options and reports of `fclones group`. It only
+/// reads.
+namespace bclones
+
+extern service PassOn {
+    fn exec(args: [u8], count: u64) -> i32 = "bclones_pass_on";
+    fn open_files() -> u64 = "bclones_open_files";
+}
+
+/// Hands a command that bclones doesn't cover to the real fclones. Returns only if there is none.
+priv fn pass_on(all: Vec<std.bytes.Bytes>, why: str) -> u8 needs { PassOn, std.sys.Stdio } {
+    let args: Vec<std.bytes.Bytes> = for_fclones(all)
+    let flat: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..args.len() {
+        flat.push_bytes(args[i].view_of())
+        flat.push_byte(0u8)
+    }
+    let _ = PassOn.exec(flat.view_of(), args.len())
+    fault("$why, and there is no fclones on PATH to ask. See bclones --help")
+}
+
+priv fn fault(msg: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bclones: $msg"); 2u8 }
+
+priv fn read_stdin_paths(mut o: Options) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut b)? > 0u64 {}
+    let at: u64 = 0u64
+    while at < b.len() {
+        let e: u64 = std.num.min(std.bytes.find_byte(b.view_of(), at, b.len(), '\n'), b.len())
+        // A line may end the Windows way.
+        let to: u64 = if e > at && e < b.len() && b.byte(e - 1u64) == '\r' { e - 1u64 } else { e }
+        if to > at { o.paths.push(copy_bytes(b.view_range(at, to))) }
+        at = e + 1u64
+    }
+}
+
+/// The absolute path of an open directory, with symbolic links resolved.
+priv fn dir_path(path: [u8]) -> std.bytes.Bytes needs { std.os.Libc } fails { std.os.Errno } {
+    let d: std.os.DirFd = std.os.DirFd.open_dir_bytes(path)?
+    defer std.os.DirFd.close_quiet(move d)
+    let buf: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    let n: u64 = d.borrow_dir().readlinkat("/proc/self/fd/${d.raw_fd()}", mut buf.slice_mut(0u64, 8192u64))?
+    copy_bytes(buf.view_of()[0u64..n])
+}
+
+priv fn split_leaf(p: [u8]) -> (u64, u64) {
+    let i: u64 = p.len
+    while i > 0u64 && p[i - 1u64] != '/' { i -= 1u64 }
+    (i, p.len)
+}
+
+/// Writes to descriptor `raw`, which stays open until the process ends.
+priv fn write_all(raw: i32, b: [u8]) needs { std.os.Libc } fails { std.sys.IoError } {
+    let f: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move f) }
+    try { std.os.write_all(f, b)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "report") }
+}
+
+/// Whether `dev` is on a spinning disk, where parallel reads only add seeks.
+priv fn rotational(dev: u64) -> bool needs { std.sys.Fs } {
+    let at: str = "/sys/dev/block/${dev >> 32u64}:${dev & 0xffff_ffffu64}"
+    let own: str = try { std.sys.Fs.read_text("$at/queue/rotational")? } catch { _ => "" }
+    let text: str = if own == "" { try { std.sys.Fs.read_text("$at/../queue/rotational")? } catch { _ => "" } } else { own }
+    text.trim() == "1"
+}
+
+/// `find` with the remembered hashes. `began` is the wall clock from before the scan.
+priv fn find_cached(gc: GroupCfg, outs: [ScanOut], files: [FileRec], began: i64, use_cache: bool, mut warnings: std.bytes.Bytes) -> Found
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.tasks.Tasks }
+{
+    let dir: Option<str> = if use_cache { cache_dir() } else { .None }
+    let cache: Cache = match dir { .Some(d) => Cache.load(d), .None => Cache.empty() }
+    let today: u32 = (std.num.max(began, 0i64).to_u64() / 86_400_000_000_000u64).to_u32()
+    let recs: Vec<CacheRec> = []
+    let found: Found = find(gc, outs, files, cache, today, mut recs, mut warnings)
+    if dir is .Some(d) && recs.len() > 0u64 && (found.hashed > 0u64 || cache.day() + 7u32 < today) {
+        // A cache that can't be written costs the next scan time, nothing else.
+        try { save_cache(d, recs.view_of(), began, today)? } catch { e => std.os.write_stderr("bclones: can't write the cache: $e\n") }
+    }
+    found
+}
+
+/// Whether a path from the command line is hidden, or ignored by the global ignore file.
+priv fn skipped(global: Vec<IgnoreFile>, no_hidden: bool, path: [u8], is_dir: bool, mut states: States) -> bool {
+    let (leaf, end) = split_leaf(path)
+    let name: [u8] = path[leaf..end]
+    if no_hidden && name.len > 0u64 && name[0u64] == '.' { return true }
+    for i in 0..global.len() { if global[i].ignores(path, name, is_dir, mut states) { return true } }
+    false
+}
+
+/// Whether `raw`, typed in the folder `base`, is already the full path that it leads to.
+priv fn as_typed(base: [u8], raw: [u8], real: [u8]) -> bool {
+    if raw.len > 0u64 && raw[0u64] == '/' { return std.bytes.eq(raw, real) }
+    let full: std.bytes.Bytes = std.bytes.Bytes.new()
+    join_into(mut full, base, raw)
+    std.bytes.eq(full.view_of(), real)
+}
+
+priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, PassOn }
+{
+    let t0: u64 = std.perf.now_ns()
+    let began: i64 = std.sys.Clock.wall().ns
+    // Paths from the command line have to exist. Those from standard input may be gone by now.
+    let named: u64 = o.paths.len()
+    let base: std.bytes.Bytes = try { dir_path(b".")? } catch { std.os.Errno { .. } => return fault("can't find the current directory") }
+    let threads: u64 = std.num.clamp(if o.threads > 0u64 { o.threads } else { std.os.cpu_count() }, 1u64, 64u64)
+    let cfg: ScanCfg = ScanCfg {
+        depth: o.depth, hidden: o.hidden, no_ignore: o.no_ignore, one_fs: o.one_fs, min: o.min, max: o.max,
+    }
+    let global: Vec<IgnoreFile> = []
+    if !o.no_ignore {
+        match global_ignore() {
+            Setting.Path { path } => {
+                let data: std.bytes.Bytes = std.bytes.Bytes.new()
+                let here: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+                let _ = read_file_at(here, path.view_of(), mut data)
+                let _ = std.os.DirFd.into_raw(move here)
+                global.push(IgnoreFile.parse(data.view_of(), 0u64))
+            },
+            Setting.Unsure => return pass_on(args, "bclones can't tell which global git ignore file counts"),
+        }
+    }
+
+    // Only now, because fclones would find standard input empty.
+    if o.stdin { try { read_stdin_paths(mut o)? } catch { e => return fault("can't read standard input: $e") } }
+
+    // Search paths: directories become jobs, plain files go straight to the results.
+    let jobs: Vec<Job> = []
+    let loose: ScanOut = ScanOut.new()
+    let missing: bool = false
+    let usable: u64 = 0u64
+    let spinning: bool = false
+    let states: States = States.new()
+    let stx: std.os.StatxBuf = std.os.zero_statx()
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer { let _ = std.os.DirFd.into_raw(move cwd) }
+    for i in 0..o.paths.len() {
+        let raw: [u8] = o.paths[i].view_of()
+        let z: std.bytes.Bytes = copy_bytes(raw)
+        z.push_byte(0u8)
+        let exists: bool = false
+        let odd: bool = false
+        let code: i32 = try {
+            cwd.statx_in(z, 0u64, raw.len, std.os.AT_STATX_DONT_SYNC, std.os.STATX_LITE, mut stx)?
+            exists = true
+            if (stx.mode & 0xF000u16) != 0x4000u16 || o.depth > 0u64 { usable += 1u64 }
+            if !spinning { spinning = rotational(stx_dev(stx)) }
+            if (stx.mode & 0xF000u16) == 0x4000u16 {
+                let p: std.bytes.Bytes = dir_path(raw)?
+                odd = o.isolate && !as_typed(base.view_of(), raw, p.view_of())
+                if o.depth == 0u64 { warn(mut loose.warnings, "skipping directory", raw, std.os.EISDIR) }
+                else if skipped(global, !o.hidden, p.view_of(), true, mut states) {
+                    // fclones skips it as well, but doesn't say so.
+                    loose.warnings.push_str("bclones: skipping the hidden or ignored folder ")
+                    push_escaped(mut loose.warnings, raw)
+                    loose.warnings.push_str("; to search it, add -. or -A\n")
+                }
+                else {
+                    let n: u64 = p.len()
+                    jobs.push(Job { path: p, base: n, depth: 0u32, root: i.to_u32(), dev: stx_dev(stx), ignores: global.clone() })
+                }
+            } else {
+                cwd.statx_in(z, 0u64, raw.len, std.os.AT_SYMLINK_NOFOLLOW | std.os.AT_STATX_DONT_SYNC, STAT_MASK, mut stx)?
+                let (leaf, end) = split_leaf(raw)
+                let name: [u8] = raw[leaf..end]
+                if (stx.mode & 0xF000u16) == 0x8000u16 && stx.size >= o.min && stx.size <= o.max {
+                    let p: std.bytes.Bytes = (if leaf == 0u64 { dir_path(b".")? } else { dir_path(raw[0u64..leaf])? })
+                    let full: std.bytes.Bytes = std.bytes.Bytes.new()
+                    join_into(mut full, p.view_of(), name)
+                    odd = o.isolate && !as_typed(base.view_of(), raw, full.view_of())
+                    if name_kept(o.names, name) && !skipped(global, !o.hidden, full.view_of(), false, mut states) {
+                        let off: u64 = loose.names.len()
+                        loose.names.push_bytes(name)
+                        loose.files.push(FileRec { size: stx.size, dev: stx_dev(stx), ino: stx.ino, name_off: off, name_len: name.len.to_u32(), dir: loose.dirs.len().to_u32(), worker: 0u32, root: i.to_u32(), mtime: stx_mtime(stx), ctime: stx_ctime(stx), nlink: stx.nlink, blocks: stx.blocks })
+                        loose.dirs.push(Span { off: loose.dir_bytes.len(), len: p.len() })
+                        loose.dir_bytes.push_bytes(p.view_of())
+                    }
+                }
+            }
+            0i32
+        } catch { std.os.Errno { code } => code }
+        // Which files --isolate keeps apart depends on how fclones compares paths that aren't plain.
+        if odd { return pass_on(args, "bclones has --isolate only for paths without links, dots or a slash at the end") }
+        // As in fclones, a path that isn't there stops the search, and one that can't be read doesn't.
+        if code != 0i32 { if !exists && i < named { missing = true }; warn(mut loose.warnings, "can't access", raw, code) }
+    }
+    if missing {
+        std.os.write_stderr(loose.warnings.view_of())
+        std.sys.Stdio.eprintln("bclones: some input paths could not be accessed")
+        return 1u8
+    }
+    if usable == 0u64 && !o.stdin {
+        std.os.write_stderr(loose.warnings.view_of())
+        std.sys.Stdio.eprintln("bclones: no input files")
+        return 1u8
+    }
+    // Opened before the search, so a bad path fails at once.
+    let out_raw: i32 = 1i32
+    if o.output is .Some(p) {
+        out_raw = try { std.os.into_raw(move cwd.open_at_bytes(p.view_of(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o666u32)?) } catch { std.os.Errno { code } => {
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            warn(mut w, "can't create the output file", p.view_of(), code)
+            std.os.write_stderr(w.view_of())
+            return 1u8
+        } }
+    }
+
+    let outs: Vec<ScanOut> = scan(cfg, o.names, move jobs, threads)
+    for i in 0..loose.files.len() { loose.files[i].worker = outs.len().to_u32() }
+    outs.push(move loose)
+    let gc: GroupCfg = GroupCfg { rf: o.rf, under: o.under, match_links: o.match_links, isolate: o.isolate, roots: o.paths.len(), threads: if o.threads == 0u64 && spinning { 1u64 } else { threads }, open_files: PassOn.open_files() }
+    let files: Vec<FileRec> = candidates(gc, outs.view_of(), o.paths.len() > 1u64)
+    let warnings: std.bytes.Bytes = std.bytes.Bytes.new()
+    let found: Found = find_cached(gc, outs.view_of(), files.view_of(), began, o.cache, mut warnings)
+
+    let wall: std.time.Timestamp = std.sys.Clock.wall()
+    let zone: i64 = try { std.sys.Clock.zone_offset(wall)? } catch { _ => 0i64 }
+    let head: Header = Header { args: o.shown.clone(), base, wall: wall.ns, zone_s: zone, stats: stats_of(gc, files.view_of(), found) }
+    let st: u8 = try {
+        write_report(gc, o.format, outs.view_of(), files.view_of(), found, head, threads, out_raw)?
+        0u8
+    } catch { e => if e.kind is .BrokenPipe { 0u8 } else { fault("can't write the report: $e") } }
+    for i in 0..outs.len() { if outs[i].warnings.len() > 0u64 { std.os.write_stderr(outs[i].warnings.view_of()) } }
+    if warnings.len() > 0u64 { std.os.write_stderr(warnings.view_of()) }
+    if !o.quiet {
+        let s: Stats = head.stats
+        let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+        if o.under { std.sys.Stdio.eprintln("bclones: ${s.files} files (${human(s.bytes)}) with too few copies, in $ms ms") }
+        else { std.sys.Stdio.eprintln("bclones: ${s.extra} redundant files (${human(s.extra_bytes)}) in ${s.groups} groups, in $ms ms") }
+    }
+    // Skips freeing memory piece by piece: the system takes it all back at once.
+    std.sys.Process.exit(st)
+    st
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.os.Argv, std.tasks.Tasks = std.tasks.PoolTasks, walk.DarwinBulkSys, PassOn } {
+        std.sys.Process.ignore_sigpipe()
+        let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+        if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"waste") { return waste_main(args) }
+        let parsed: Result<Options, Fault> = try parse(args)
+        match move parsed {
+            .Ok(o) => run(move o, args),
+            .Err(f) => match f {
+                Fault.Help => { try { std.sys.Stdio.write_out(HELP)? } catch { _ => () }; 0u8 },
+                Fault.Version => { try { std.sys.Stdio.write_out("bclones $VERSION\n")? } catch { _ => () }; 0u8 },
+                Fault.Usage { msg } => pass_on(args, msg),
+                Fault.Refused { msg } => { std.sys.Stdio.eprintln("bclones: $msg"); 1u8 },
+            },
+        }
+    }
+}

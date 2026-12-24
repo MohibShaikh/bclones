@@ -1,0 +1,212 @@
+/// `bclones waste`: how much space equal files inside `node_modules` folders take. It only reads.
+namespace bclones
+
+pub const WASTE_HELP: str = "bclones waste: show how much space equal files in node_modules folders take\n\nusage: bclones waste [--json] [--top N] PATH...\n\n      --json       one JSON object, also for errors\n      --top N      number of projects to list (default 10)\n      --cache      remember hashes, and trust those from earlier runs\n  -t, --threads N  number of threads\n\nIt changes nothing. Of files with the same content, all but one count as waste. Hard\nlinks to one file count once. A file that also has a name outside these folders,\nsuch as in the store of pnpm, never counts, because deleting it frees nothing.\nOther file systems below PATH are skipped.\n\nexit status: 0 done, 2 nothing done. What couldn't be read is on standard error.\n"
+
+pub struct WasteOptions { paths: Vec<std.bytes.Bytes> = [], json: bool = false, cache: bool = false, top: u64 = 10u64, threads: u64 = 0u64 }
+
+pub fn parse_waste(args: Vec<std.bytes.Bytes>) -> WasteOptions fails { Fault } {
+    let o: WasteOptions = WasteOptions {}
+    let i: u64 = 1u64
+    let only_paths: bool = false
+    while i < args.len() {
+        let w: [u8] = args[i].view_of()
+        i += 1u64
+        if only_paths || w.len < 2u64 || w[0u64] != '-' { o.paths.push(copy_bytes(w)); continue }
+        let s: str = try { std.bytes.to_str(w)? } catch { _ => usage<str>("an option isn't valid UTF-8")? }
+        if s == "--" { only_paths = true; continue }
+        if s == "--json" { o.json = true; continue }
+        if s == "--cache" { o.cache = true; continue }
+        if s == "--help" || s == "-h" { fail Fault.Help }
+        // `--top 5`, `--top=5`, `-t 2` and `-t2`.
+        let eq: u64 = std.bytes.find_byte(w, 0u64, w.len, '=')
+        let attached: bool = s.starts_with("-t") && s.len() > 2u64
+        let name: str = if attached { "--threads" } else if s == "-t" { "--threads" } else { s[0u64..eq].clone() }
+        if name != "--top" && name != "--threads" { usage<()>("unknown option $s")? }
+        let v: str = if attached { s[2u64..s.len()].clone() } else if eq < w.len { s[(eq + 1u64)..s.len()].clone() } else {
+            if i >= args.len() { usage<()>("$name needs a number")? }
+            i += 1u64
+            try { std.bytes.to_str(args[i - 1u64].view_of())? } catch { _ => usage<str>("$name needs a number")? }
+        }
+        let n: u64 = parse_count(name, v)?
+        if name == "--top" { o.top = n } else { o.threads = n }
+    }
+    o
+}
+
+/// Whether `--json` is among the arguments, for errors that come before they are understood.
+priv fn wants_json(args: Vec<std.bytes.Bytes>) -> bool {
+    for i in 0..args.len() { if std.bytes.eq(args[i].view_of(), b"--json") { return true } }
+    false
+}
+
+/// Says why nothing was done.
+priv fn stop(json: bool, msg: str) -> u8 needs { std.sys.Stdio, std.os.Libc } {
+    if json {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"error\":")
+        push_json_str(mut out, msg)
+        out.push_str("}\n")
+        let _ = say(out)
+    }
+    fault(msg)
+}
+
+priv struct Project { path: std.bytes.Bytes, bytes: u64, files: u64 }
+
+priv struct Waste { bytes: u64, files: u64, projects: Vec<Project> }
+
+/// Length of the part of `path` before its first `/node_modules`.
+pub fn project_len(path: [u8]) -> u64 {
+    let i: u64 = 0u64
+    while i + 13u64 <= path.len {
+        if path[i] == '/' && std.bytes.eq(path[i..(i + 13u64)], b"/node_modules") && (i + 13u64 == path.len || path[i + 13u64] == '/') { return i }
+        i += 1u64
+    }
+    path.len
+}
+
+priv fn add_up(outs: [ScanOut], files: [FileRec], f: Found) -> Waste {
+    let p: Waste = Waste { bytes: 0u64, files: 0u64, projects: [] }
+    let index: Map<Vec<u8>, u64> = Map.new()
+    let path: std.bytes.Bytes = std.bytes.Bytes.new()
+    for g in f.groups {
+        // The one that doesn't count. Better one with a name elsewhere, such as in the store of
+        // pnpm, because its space would stay in use.
+        let first: u64 = g.first
+        for i in g.first..(g.first + g.count) {
+            if files[f.nodes[i].first].nlink.to_u64() > f.nodes[i].count { first = i; break }
+        }
+        for i in g.first..(g.first + g.count) {
+            let n: Node = f.nodes[i]
+            let r: FileRec = files[n.first]
+            if i == first || r.nlink.to_u64() > n.count { continue }
+            p.bytes += r.blocks * 512u64
+            p.files += 1u64
+            path_into(outs, r, mut path)
+            let name: [u8] = path.view_range(0u64, std.num.max(project_len(path.view_of()), 1u64))
+            let at: u64 = match index.lookup(name.to_vec()) { .Some(k) => k, .None => {
+                p.projects.push(Project { path: copy_bytes(name), bytes: 0u64, files: 0u64 })
+                index.insert(name.to_vec(), p.projects.len() - 1u64)
+                p.projects.len() - 1u64
+            } }
+            p.projects[at].bytes += r.blocks * 512u64
+            p.projects[at].files += 1u64
+        }
+    }
+    p.projects.sort_by(|a: Project, b: Project| -> Ordering { u64_cmp(b.bytes, a.bytes) })
+    p
+}
+
+/// Prints the answer. A reader that has gone away is fine, and a full disk isn't.
+priv fn say(text: std.bytes.Bytes) -> u8 needs { std.sys.Stdio, std.os.Libc } {
+    try { write_all(1i32, text.view_of())?; 0u8 } catch { e => if e.kind is .BrokenPipe { 0u8 } else { fault("can't write the answer: $e") } }
+}
+
+priv fn push_commas(mut out: std.bytes.Bytes, n: u64) {
+    if n >= 1000u64 { push_commas(mut out, n / 1000u64); out.push_byte(','); if n % 1000u64 < 100u64 { out.push_byte('0') }; if n % 1000u64 < 10u64 { out.push_byte('0') } }
+    out.push_u64(n % 1000u64)
+}
+
+priv fn push_projects(mut out: std.bytes.Bytes, p: Waste, top: u64) {
+    let n: u64 = std.num.min(top, p.projects.len())
+    for i in 0..n {
+        let h: str = human(p.projects[i].bytes)
+        for _ in h.len()..11u64 { out.push_byte(' ') }
+        out.push_str("$h  ")
+        push_escaped(mut out, p.projects[i].path.view_of())
+        out.push_byte('\n')
+    }
+    if n < p.projects.len() {
+        let rest: u64 = 0u64
+        for i in n..p.projects.len() { rest += p.projects[i].bytes }
+        let h: str = human(rest)
+        for _ in h.len()..11u64 { out.push_byte(' ') }
+        out.push_str("$h  in ${p.projects.len() - n} more\n")
+    }
+}
+
+priv fn push_json_projects(mut out: std.bytes.Bytes, p: Waste, top: u64) {
+    out.push_str("\"projects\":[")
+    for i in 0..std.num.min(top, p.projects.len()) {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"path\":")
+        push_json_str(mut out, p.projects[i].path.view_of())
+        out.push_str(",\"bytes\":${p.projects[i].bytes},\"files\":${p.projects[i].files}}")
+    }
+    out.push_str("],\"project_count\":${p.projects.len()}")
+}
+
+priv fn lstat(path: [u8], mut stx: std.os.StatxBuf) needs { std.os.Libc } fails { std.os.Errno } {
+    let z: std.bytes.Bytes = copy_bytes(path)
+    z.push_byte(0u8)
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer { let _ = std.os.DirFd.into_raw(move cwd) }
+    cwd.statx_in(z, 0u64, path.len, std.os.AT_SYMLINK_NOFOLLOW, STAT_MASK, mut stx)?
+}
+
+/// Prints the first five lines of `w` to standard error, and answers how many there are.
+priv fn print_some(w: [u8]) -> u64 needs { std.os.Libc } {
+    let lines: u64 = 0u64
+    let cut: u64 = 0u64
+    for i in 0..w.len { if w[i] == '\n' { lines += 1u64; if lines <= 5u64 { cut = i + 1u64 } } }
+    if cut > 0u64 { std.os.write_stderr(w[0u64..cut]) }
+    if lines > 5u64 { let more: str = "bclones: and ${lines - 5u64} more like these\n"; std.os.write_stderr(more) }
+    lines
+}
+
+pub fn waste_main(args: Vec<std.bytes.Bytes>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, PassOn }
+{
+    let parsed: Result<WasteOptions, Fault> = try parse_waste(args)
+    let o: WasteOptions = match move parsed {
+        .Ok(v) => v,
+        .Err(Fault.Usage { msg }) => return stop(wants_json(args), "$msg; see bclones waste --help"),
+        .Err(Fault.Refused { msg }) => return stop(wants_json(args), msg),
+        .Err(_) => { try { std.sys.Stdio.write_out(WASTE_HELP)? } catch { _ => () }; return 0u8 },
+    }
+    if o.paths.len() == 0u64 { return stop(o.json, "no paths given; try: bclones waste .") }
+    let began: i64 = std.sys.Clock.wall().ns
+    let threads: u64 = std.num.clamp(if o.threads > 0u64 { o.threads } else { std.os.cpu_count() }, 1u64, 64u64)
+    let jobs: Vec<Job> = []
+    let spinning: bool = false
+    for i in 0..o.paths.len() {
+        let raw: [u8] = o.paths[i].view_of()
+        let stx: std.os.StatxBuf = std.os.zero_statx()
+        let w: std.bytes.Bytes = std.bytes.Bytes.new()
+        try {
+            let p: std.bytes.Bytes = dir_path(raw)?
+            lstat(p.view_of(), mut stx)?
+            if !spinning { spinning = rotational(stx_dev(stx)) }
+            let n: u64 = p.len()
+            let inside: bool = project_len(p.view_of()) < n
+            jobs.push(Job { path: p, base: n, depth: 0u32, root: i.to_u32(), dev: stx_dev(stx), pkg: if inside { INSIDE } else { OUTSIDE } })
+        } catch { std.os.Errno { code } => warn(mut w, "can't read the folder", raw, code) }
+        if w.len() > 0u64 { return stop(o.json, (try { std.bytes.to_str(w.view_range(9u64, w.len() - 1u64))? } catch { _ => "can't read a folder" })) }
+    }
+    let cfg: ScanCfg = ScanCfg { depth: 0xffff_ffffu64, hidden: true, no_ignore: true, one_fs: true, min: 1u64, max: std.u64.MAX, packages: true }
+    let outs: Vec<ScanOut> = scan(cfg, [], move jobs, threads)
+    let io_threads: u64 = if o.threads == 0u64 && spinning { 1u64 } else { threads }
+    let gc: GroupCfg = GroupCfg { rf: 1u64, under: false, match_links: false, isolate: false, roots: o.paths.len(), threads: io_threads, open_files: PassOn.open_files() }
+    let files: Vec<FileRec> = candidates(gc, outs.view_of(), o.paths.len() > 1u64)
+    let warnings: std.bytes.Bytes = std.bytes.Bytes.new()
+    let found: Found = find_cached(gc, outs.view_of(), files.view_of(), began, o.cache, mut warnings)
+    let p: Waste = add_up(outs.view_of(), files.view_of(), found)
+    for i in 0..outs.len() { warnings.push_bytes(outs[i].warnings.view_of()) }
+    let unread: u64 = print_some(warnings.view_of())
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    if o.json {
+        out.push_str("{\"wasted_bytes\":${p.bytes},\"files\":${p.files},")
+        push_json_projects(mut out, p, o.top)
+        out.push_str(",\"unread\":$unread}\n")
+    } else if p.files == 0u64 { out.push_str("No package files with the same content.\n") }
+    else {
+        out.push_str("${human(p.bytes)} is taken by package files that you have more than once: ")
+        push_commas(mut out, p.files)
+        out.push_str(if p.files == 1u64 { " copy.\n\n" } else { " copies.\n\n" })
+        push_projects(mut out, p, o.top)
+        out.push_str("\nNothing was changed. To get space back, delete the node_modules folders of projects that\nyou don't use now, or install with pnpm, which keeps one copy of each file.\n")
+    }
+    say(out)
+}

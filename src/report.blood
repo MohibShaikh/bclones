@@ -1,0 +1,270 @@
+/// The four report formats of `fclones group`.
+namespace bclones
+
+/// `text` with control characters, backslashes and invalid UTF-8 escaped, as fclones writes paths.
+pub fn push_escaped(mut out: std.bytes.Bytes, text: [u8]) {
+    let plain: bool = std.bytes.is_valid_utf8(text)
+    if plain { for i in 0..text.len { if text[i] < 32u8 || text[i] == '\\' || text[i] == 127u8 { plain = false; break } } }
+    if plain { out.push_bytes(text); return }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text[i]
+        let n: u64 = if b < 128u8 { 1u64 } else if b >= 0xF0u8 { 4u64 } else if b >= 0xE0u8 { 3u64 } else { 2u64 }
+        if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 32u8 || b == 127u8 || i + n > text.len || !std.bytes.is_valid_utf8(text[i..(i + n)]) {
+            out.push_str("\\x")
+            out.push_hex(b.to_u64(), 2u64, std.enc.Case.Upper)
+            n = 1u64
+        }
+        else { out.push_bytes(text[i..(i + n)]) }
+        i += n
+    }
+}
+
+/// `1234567` as `1.2 MB`: decimal units, one digit after the point.
+pub fn human(n: u64) -> str {
+    if n < 1000u64 { return "$n B" }
+    let units: str = "KMGTPE"
+    let u: u64 = 0u64
+    let div: u64 = 1000u64
+    while n / div >= 1000u64 { div *= 1000u64; u += 1u64 }
+    let tenths: u64 = n / (div / 10u64) + (if n % (div / 10u64) * 2u64 >= div / 10u64 { 1u64 } else { 0u64 })
+    // 999,950 bytes round up to the next unit.
+    if tenths >= 10_000u64 && u < 5u64 { return "1.0 ${units[(u + 1u64)..(u + 2u64)]}B" }
+    "${tenths / 10u64}.${tenths % 10u64} ${units[u..(u + 1u64)]}B"
+}
+
+pub struct Stats { groups: u64, files: u64, bytes: u64, extra: u64, extra_bytes: u64, missing: u64, missing_bytes: u64 }
+
+pub struct Header { args: Vec<std.bytes.Bytes>, base: std.bytes.Bytes, wall: i64, zone_s: i64, stats: Stats }
+
+pub fn stats_of(c: GroupCfg, files: [FileRec], f: Found) -> Stats {
+    let s: Stats = Stats { groups: f.groups.len(), files: 0u64, bytes: 0u64, extra: 0u64, extra_bytes: 0u64, missing: 0u64, missing_bytes: 0u64 }
+    for g in f.groups {
+        let size: u64 = f.nodes[g.first].size
+        let n: u64 = 0u64
+        for i in g.first..(g.first + g.count) { n += f.nodes[i].count }
+        let x: u64 = redundant(c, files, f.nodes.view_of(), g)
+        let m: u64 = if c.under { c.rf - replicas(c, files, f.nodes.view_of(), g) } else { 0u64 }
+        s.files += n
+        s.bytes += n * size
+        s.extra += x
+        s.extra_bytes += x * size
+        s.missing += m
+        s.missing_bytes += m * size
+    }
+    s
+}
+
+priv fn push_digest(mut out: std.bytes.Bytes, d: Digest) {
+    out.push_hex(d.hi, 16u64, std.enc.Case.Lower)
+    out.push_hex(d.lo, 16u64, std.enc.Case.Lower)
+}
+
+/// One argument quoted for a POSIX shell, the way fclones reads it back.
+pub fn push_quoted(mut out: std.bytes.Bytes, arg: [u8]) {
+    let odd: bool = !std.bytes.is_valid_utf8(arg)
+    let special: bool = arg.len == 0u64
+    for i in 0..arg.len {
+        let b: u8 = arg[i]
+        if b < 32u8 || b == 127u8 || b == '\'' { odd = true }
+        let word: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '_' || b == '-' || b == '=' || b == ',' || b == ':' || b >= 128u8
+        if !word { special = true }
+    }
+    if odd {
+        let e: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_escaped(mut e, arg)
+        out.push_str("$'")
+        for i in 0..e.len() { if e.byte(i) == '\'' { out.push_byte('\\') }; out.push_byte(e.byte(i)) }
+        out.push_byte('\'')
+    } else if special { out.push_byte('\''); out.push_bytes(arg); out.push_byte('\'') }
+    else { out.push_bytes(arg) }
+}
+
+priv fn push_zone(mut out: std.bytes.Bytes, zone_s: i64, sep: str) {
+    let a: u64 = (if zone_s < 0i64 { 0i64 - zone_s } else { zone_s }).to_u64() / 60u64
+    out.push_str(if zone_s < 0i64 { "-" } else { "+" })
+    if a / 60u64 < 10u64 { out.push_byte('0') }
+    out.push_u64(a / 60u64)
+    out.push_str(sep)
+    if a % 60u64 < 10u64 { out.push_byte('0') }
+    out.push_u64(a % 60u64)
+}
+
+priv fn push_text_header(mut out: std.bytes.Bytes, h: Header) {
+    // `fclones remove`, `link` and `dedupe` look for this first line.
+    out.push_str("# Report by fclones 0.35.0 (made by bclones $VERSION)\n# Timestamp: ")
+    let t: str = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: h.wall + h.zone_s * 1_000_000_000i64 }), "%F %T.%N")
+    out.push_str(t[0u64..(t.len() - 6u64)])
+    out.push_byte(' ')
+    push_zone(mut out, h.zone_s, "")
+    out.push_str("\n# Command: bclones")
+    for i in 0..h.args.len() { out.push_byte(' '); push_quoted(mut out, h.args[i].view_of()) }
+    out.push_str("\n# Base dir: ")
+    push_escaped(mut out, h.base.view_of())
+    let s: Stats = h.stats
+    out.push_str("\n# Total: ${s.bytes} B (${human(s.bytes)}) in ${s.files} files in ${s.groups} groups\n")
+    out.push_str("# Redundant: ${s.extra_bytes} B (${human(s.extra_bytes)}) in ${s.extra} files\n")
+    out.push_str("# Missing: ${s.missing_bytes} B (${human(s.missing_bytes)}) in ${s.missing} files\n")
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, raw: [u8]) {
+    // Escaping leaves only printable text, so JSON needs just quotes and backslashes.
+    let e: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_escaped(mut e, raw)
+    out.push_byte('"')
+    for i in 0..e.len() {
+        let b: u8 = e.byte(i)
+        if b == '"' || b == '\\' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+}
+
+priv fn push_json_header(mut out: std.bytes.Bytes, h: Header) {
+    out.push_str("{\n  \"header\": {\n    \"version\": \"$VERSION\",\n    \"timestamp\": \"")
+    out.push_str(std.time.format_civil(std.time.utc(std.time.Timestamp { ns: h.wall + h.zone_s * 1_000_000_000i64 }), "%FT%T.%N"))
+    push_zone(mut out, h.zone_s, ":")
+    out.push_str("\",\n    \"command\": [\n      \"bclones\"")
+    for i in 0..h.args.len() { out.push_str(",\n      "); push_json_str(mut out, h.args[i].view_of()) }
+    out.push_str("\n    ],\n    \"base_dir\": ")
+    push_json_str(mut out, h.base.view_of())
+    let s: Stats = h.stats
+    out.push_str(",\n    \"stats\": {\n      \"group_count\": ${s.groups},\n      \"total_file_count\": ${s.files},\n      \"total_file_size\": ${s.bytes},\n")
+    out.push_str("      \"redundant_file_count\": ${s.extra},\n      \"redundant_file_size\": ${s.extra_bytes},\n")
+    out.push_str("      \"missing_file_count\": ${s.missing},\n      \"missing_file_size\": ${s.missing_bytes}\n    }\n  },\n  \"groups\": [")
+}
+
+priv fn push_csv(mut out: std.bytes.Bytes, raw: [u8]) {
+    let e: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_escaped(mut e, raw)
+    let quote: bool = false
+    for i in 0..e.len() { if e.byte(i) == '"' || e.byte(i) == ',' { quote = true } }
+    if !quote { out.push_bytes(e.view_of()); return }
+    out.push_byte('"')
+    for i in 0..e.len() { if e.byte(i) == '"' { out.push_byte('"') }; out.push_byte(e.byte(i)) }
+    out.push_byte('"')
+}
+
+@derive(Copy)
+priv struct Line { root: u32, off: u64, len: u64, depth: u64 }
+
+/// The order of fclones, which decides what `fclones remove` keeps: fewer folders first, then
+/// name by name from the root.
+pub fn path_cmp(a: [u8], b: [u8]) -> Ordering {
+    let n: u64 = std.num.min(a.len, b.len)
+    for i in 0..n {
+        if a[i] == b[i] { continue }
+        if a[i] == '/' { return .Less }
+        if b[i] == '/' { return .Greater }
+        return if a[i] < b[i] { .Less } else { .Greater }
+    }
+    u64_cmp(a.len, b.len)
+}
+
+priv fn slashes(p: [u8]) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..p.len { if p[i] == '/' { n += 1u64 } }
+    n
+}
+
+/// Groups that one worker formats at a time.
+priv const BATCH: u64 = 256u64
+
+priv struct Piece { at: u64, text: std.bytes.Bytes }
+
+/// Writes the report to descriptor `raw`. Workers format the groups, which come out in order.
+pub fn write_report(c: GroupCfg, fmt: Format, outs: [ScanOut], files: [FileRec], f: Found, h: Header, threads: u64, raw: i32) needs { std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    match fmt {
+        Format.Text => push_text_header(mut out, h),
+        Format.Json => push_json_header(mut out, h),
+        Format.Csv => out.push_str("size,hash,count,files\n"),
+        Format.Fdupes => (),
+    }
+    write_all(raw, out.view_of())?
+    // A round at a time, so that a huge report doesn't have to fit in memory.
+    let round: u64 = BATCH * 512u64
+    let first: u64 = 0u64
+    while first < f.groups.len() {
+        let end: u64 = std.num.min(first + round, f.groups.len())
+        let batches: u64 = (end - first + BATCH - 1u64) / BATCH
+        let cursor: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let done: Vec<Vec<Piece>> = std.tasks.run_workers<Vec<Piece>>(std.num.min(threads, batches), |_k: u64| -> Vec<Piece> {
+            let mine: Vec<Piece> = []
+            loop {
+                let b: u64 = cursor.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if b >= batches { break }
+                let from: u64 = first + b * BATCH
+                mine.push(Piece { at: b, text: format_groups(c, fmt, outs, files, f, from, std.num.min(from + BATCH, end)) })
+            }
+            mine
+        })
+        let pieces: Vec<Piece> = []
+        for v in move done { for p in move v { pieces.push(move p) } }
+        pieces.sort_by(|a: Piece, b: Piece| -> Ordering { u64_cmp(a.at, b.at) })
+        for i in 0..pieces.len() { write_all(raw, pieces[i].text.view_of())? }
+        first = end
+    }
+    if fmt is Format.Json {
+        out.clear()
+        out.push_str(if f.groups.len() > 0u64 { "\n  ]\n}\n" } else { "]\n}\n" })
+        write_all(raw, out.view_of())?
+    }
+}
+
+priv fn format_groups(c: GroupCfg, fmt: Format, outs: [ScanOut], files: [FileRec], f: Found, from: u64, to: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    let one: std.bytes.Bytes = std.bytes.Bytes.new()
+    let lines: Vec<Line> = []
+    for gi in from..to {
+        let g: Group = f.groups[gi]
+        text.clear()
+        lines.clear()
+        for i in g.first..(g.first + g.count) {
+            for k in f.nodes[i].first..(f.nodes[i].first + f.nodes[i].count) {
+                path_into(outs, files[k], mut one)
+                lines.push(Line { root: if c.isolate { files[k].root } else { 0u32 }, off: text.len(), len: one.len(), depth: slashes(one.view_of()) })
+                text.push_bytes(one.view_of())
+            }
+        }
+        lines.sort_by(|a: Line, b: Line| -> Ordering {
+            if a.root < b.root { .Less } else if a.root > b.root { .Greater }
+            else if a.depth != b.depth { u64_cmp(a.depth, b.depth) }
+            else { path_cmp(text.view_range(a.off, a.off + a.len), text.view_range(b.off, b.off + b.len)) }
+        })
+        let size: u64 = f.nodes[g.first].size
+        let dig: Digest = f.nodes[g.first].dig
+        match fmt {
+            Format.Text => { push_digest(mut out, dig); out.push_str(", $size B (${human(size)}) * ${lines.len()}:\n") },
+            Format.Csv => { out.push_u64(size); out.push_byte(','); push_digest(mut out, dig); out.push_byte(','); out.push_u64(lines.len()) },
+            Format.Json => {
+                out.push_str(if gi > 0u64 { ",\n    {\n      \"file_len\": " } else { "\n    {\n      \"file_len\": " })
+                out.push_u64(size)
+                out.push_str(",\n      \"file_hash\": \"")
+                push_digest(mut out, dig)
+                out.push_str("\",\n      \"files\": [")
+            },
+            Format.Fdupes => (),
+        }
+        for li in 0..lines.len() {
+            let p: [u8] = text.view_range(lines[li].off, lines[li].off + lines[li].len)
+            match fmt {
+                Format.Text => { out.push_str("    "); push_escaped(mut out, p); out.push_byte('\n') },
+                Format.Fdupes => { push_escaped(mut out, p); out.push_byte('\n') },
+                Format.Csv => { out.push_byte(','); push_csv(mut out, p) },
+                Format.Json => { out.push_str(if li > 0u64 { ",\n        " } else { "\n        " }); push_json_str(mut out, p) },
+            }
+        }
+        match fmt {
+            Format.Fdupes | Format.Csv => out.push_byte('\n'),
+            Format.Json => out.push_str("\n      ]\n    }"),
+            Format.Text => (),
+        }
+    }
+    out
+}

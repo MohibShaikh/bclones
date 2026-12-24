@@ -1,0 +1,389 @@
+/// Groups files by size, then by a cheap hash of both ends, then by a hash of everything.
+/// Files up to `WHOLE` bytes are hashed whole the first time they are opened.
+namespace bclones
+
+priv const WHOLE: u64 = 16_384u64
+priv const EDGE: u64 = 4_096u64
+priv const CHUNK: u64 = 4_194_304u64
+priv const READ: u64 = 131_072u64
+
+/// One inode: `count` consecutive records of the sorted file list.
+@derive(Copy)
+pub struct Node {
+    first: u64,
+    count: u64,
+    size: u64,
+    dig: Digest,
+    /// The digest covers the whole file.
+    done: bool,
+    failed: bool,
+    /// Index of its cache record.
+    rec: u64,
+}
+
+/// `count` consecutive nodes with the same size and digest.
+@derive(Copy)
+pub struct Group { first: u64, count: u64 }
+
+@derive(Copy)
+pub struct GroupCfg { rf: u64, under: bool, match_links: bool, isolate: bool, roots: u64, threads: u64, open_files: u64 }
+
+@derive(Copy)
+priv struct Part { node: u64, chunk: u64, dig: Digest, code: i32 }
+
+priv struct PartsOut { parts: Vec<Part>, warnings: std.bytes.Bytes }
+
+/// Number of copies a group counts as: inodes, or paths with `-H`, or search roots with `-I`.
+pub fn replicas(c: GroupCfg, files: [FileRec], nodes: [Node], g: Group) -> u64 {
+    if !c.isolate && !c.match_links { return g.count }
+    let total: u64 = 0u64
+    let per: Vec<u64> = if c.isolate { Vec.filled<u64>(c.roots, 0u64) } else { [] }
+    for i in g.first..(g.first + g.count) {
+        total += nodes[i].count
+        if c.isolate { for k in nodes[i].first..(nodes[i].first + nodes[i].count) { per[files[k].root.to_u64()] += 1u64 } }
+    }
+    if !c.isolate { return total }
+    let used: u64 = 0u64
+    for i in 0..per.len() { if per[i] > 0u64 { used += 1u64 } }
+    used
+}
+
+/// Paths beyond the copies that may stay.
+pub fn redundant(c: GroupCfg, files: [FileRec], nodes: [Node], g: Group) -> u64 {
+    if c.under { return 0u64 }
+    let keep: u64 = std.num.max(c.rf, 1u64)
+    let total: u64 = 0u64
+    let per: Vec<u64> = if c.isolate { Vec.filled<u64>(c.roots, 0u64) } else { [] }
+    for i in g.first..(g.first + g.count) {
+        total += nodes[i].count
+        if c.isolate { for k in nodes[i].first..(nodes[i].first + nodes[i].count) { per[files[k].root.to_u64()] += 1u64 } }
+    }
+    if !c.isolate { return if total > keep { total - keep } else { 0u64 } }
+    let extra: u64 = 0u64
+    let used: u64 = 0u64
+    for i in 0..per.len() {
+        if per[i] == 0u64 { continue }
+        used += 1u64
+        if used > keep { extra += per[i] }
+    }
+    extra
+}
+
+priv fn u64_cmp(a: u64, b: u64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+priv fn rec_cmp(a: FileRec, b: FileRec) -> Ordering {
+    if a.size != b.size { return u64_cmp(b.size, a.size) }
+    if a.ino != b.ino { return u64_cmp(a.ino, b.ino) }
+    u64_cmp(a.dev, b.dev)
+}
+
+/// What the sort of the file list moves around, instead of whole records.
+@derive(Copy)
+priv struct Key { size: u64, ino: u64, at: u64 }
+
+priv fn key_cmp(outs: [ScanOut], a: Key, b: Key) -> Ordering {
+    if a.size != b.size { return u64_cmp(b.size, a.size) }
+    if a.ino != b.ino { return u64_cmp(a.ino, b.ino) }
+    u64_cmp(outs[a.at >> 40u64].files[a.at & 0xff_ffff_ffffu64].dev, outs[b.at >> 40u64].files[b.at & 0xff_ffff_ffffu64].dev)
+}
+
+/// Sorts one chunk per thread, then merges neighbours until one is left.
+priv fn sort_keys(outs: [ScanOut], mut keys: Vec<Key>, threads: u64) needs { std.tasks.Tasks } {
+    let n: u64 = keys.len()
+    if n < 2u64 { return }
+    let width: u64 = std.num.max(n / std.num.max(threads, 1u64) + 1u64, 4096u64)
+    std.tasks.par_for_chunks_mut(mut keys.items.slice_mut(0u64, n), width, |_i: u64, mut part: [Key]| -> () {
+        std.slice.sort_by(mut part, |a: Key, b: Key| -> Ordering { key_cmp(outs, a, b) })
+    })
+    while width < n {
+        let next: Vec<Key> = Vec.with_capacity(n)
+        let from: u64 = 0u64
+        while from < n {
+            let mid: u64 = std.num.min(from + width, n)
+            let end: u64 = std.num.min(mid + width, n)
+            let i: u64 = from
+            let j: u64 = mid
+            while i < mid && j < end {
+                if key_cmp(outs, keys[j], keys[i]) is .Less { next.push(keys[j]); j += 1u64 } else { next.push(keys[i]); i += 1u64 }
+            }
+            while i < mid { next.push(keys[i]); i += 1u64 }
+            while j < end { next.push(keys[j]); j += 1u64 }
+            from = end
+        }
+        keys = next
+        width *= 2u64
+    }
+}
+
+/// Collects every scanned file whose size could still form a group, sorted by size and inode.
+pub fn candidates(c: GroupCfg, outs: [ScanOut], overlap: bool) -> Vec<FileRec> needs { std.tasks.Tasks } {
+    let total: u64 = 0u64
+    for i in 0..outs.len { total += outs[i].files.len() }
+    // A small table of hashed sizes rejects most unique sizes before the sort.
+    let slots: u64 = 1024u64
+    while slots < total * 2u64 { slots *= 2u64 }
+    let counts: Vec<u8> = if c.under || c.rf == 0u64 { [] } else { Vec.filled<u8>(slots, 0u8) }
+    if counts.len() > 0u64 {
+        for i in 0..outs.len {
+            for k in 0..outs[i].files.len() {
+                let h: u64 = std.hash.mix64(outs[i].files[k].size) & (slots - 1u64)
+                if counts[h] < 2u8 { counts[h] += 1u8 }
+            }
+        }
+    }
+    let keys: Vec<Key> = Vec.with_capacity(total)
+    for i in 0..outs.len {
+        for k in 0..outs[i].files.len() {
+            let size: u64 = outs[i].files[k].size
+            if counts.len() == 0u64 || counts[std.hash.mix64(size) & (slots - 1u64)] >= 2u8 {
+                keys.push(Key { size, ino: outs[i].files[k].ino, at: (i << 40u64) | k })
+            }
+        }
+    }
+    sort_keys(outs, mut keys, c.threads)
+    let files: Vec<FileRec> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() { files.push(outs[keys[i].at >> 40u64].files[keys[i].at & 0xff_ffff_ffffu64]) }
+    if overlap { drop_same_paths(outs, mut files) }
+    files
+}
+
+/// Overlapping search paths reach a file twice. Keeps each path once.
+priv fn drop_same_paths(outs: [ScanOut], mut files: Vec<FileRec>) {
+    let kept: Vec<FileRec> = Vec.with_capacity(files.len())
+    let path: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Paths of one inode, and where they are in `kept`.
+    let known: Map<Vec<u8>, u64> = Map.new()
+    for i in 0..files.len() {
+        let f: FileRec = files[i]
+        let again: bool = i > 0u64 && files[i - 1u64].ino == f.ino && files[i - 1u64].dev == f.dev && files[i - 1u64].size == f.size
+        let more: bool = i + 1u64 < files.len() && files[i + 1u64].ino == f.ino && files[i + 1u64].dev == f.dev && files[i + 1u64].size == f.size
+        if !again && known.len() > 0u64 { known = Map.new() }
+        if again || more {
+            path_into(outs, f, mut path)
+            let key: Vec<u8> = path.view_of().to_vec()
+            if known.lookup(key) is .Some(j) {
+                if f.root < kept[j].root { kept[j].root = f.root }
+                continue
+            }
+            known.insert(key, kept.len())
+        }
+        kept.push(f)
+    }
+    files = kept
+}
+
+/// Runs of equal size (and digest) in `nodes`, dropping those that can't be reported.
+priv fn runs(c: GroupCfg, files: [FileRec], nodes: [Node], last: bool) -> Vec<Group> {
+    let out: Vec<Group> = []
+    let i: u64 = 0u64
+    while i < nodes.len {
+        let j: u64 = i + 1u64
+        while j < nodes.len && nodes[j].size == nodes[i].size && nodes[j].dig.hi == nodes[i].dig.hi && nodes[j].dig.lo == nodes[i].dig.lo { j += 1u64 }
+        let g: Group = Group { first: i, count: j - i }
+        let keep: bool = if c.under { !last || replicas(c, files, nodes, g) < c.rf } else { replicas(c, files, nodes, g) > c.rf }
+        if keep { out.push(g) }
+        i = j
+    }
+    out
+}
+
+priv fn read_range(fd: std.os.Fd, mut h: Hash128, from: u64, to: u64, mut buf: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
+    let at: u64 = from
+    while at < to {
+        // Whole buffers only, except at the end: the hash wants multiples of 64 bytes.
+        let want: u64 = std.num.min(READ, to - at)
+        let got: u64 = 0u64
+        while got < want {
+            let n: u64 = fd.pread(mut buf.slice_mut(got, want), at + got)?
+            // The file shrank while it was read.
+            if n == 0u64 { fail std.os.Errno { code: std.os.EIO } }
+            got += n
+        }
+        h.update(buf.view_range(0u64, want))
+        at += want
+    }
+}
+
+/// Opens `path` and asks the disk for the bytes `hash_open` will read, without waiting for them.
+priv fn open_part(path: [u8], size: u64, chunk: u64, edges: bool) -> i32 needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer { let _ = std.os.DirFd.into_raw(move cwd) }
+    let fd: std.os.Fd = cwd.open_at_bytes(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0u32)?
+    if edges && size > WHOLE {
+        advise(fd, 0u64, EDGE)
+        advise(fd, size - EDGE, EDGE)
+    } else {
+        let from: u64 = chunk * CHUNK
+        advise(fd, from, std.num.min(CHUNK, size - from))
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn advise(fd: std.os.Fd, from: u64, len: u64) needs { std.sys.Fs } {
+    try { std.sys.advise_file(fd.borrow(), from, len, std.sys.FileAdvice.WillNeed)? } catch { _ => () }
+}
+
+/// Hashes the part of the file that `open_part` prepared, and closes it.
+priv fn hash_open(raw: i32, size: u64, chunk: u64, edges: bool, mut buf: std.bytes.Bytes) -> Digest needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer std.os.close_quiet(move fd)
+    let h: Hash128 = Hash128.new()
+    if edges && size > WHOLE {
+        read_range(fd, mut h, 0u64, EDGE, mut buf)?
+        read_range(fd, mut h, size - EDGE, size, mut buf)?
+    } else {
+        let from: u64 = chunk * CHUNK
+        read_range(fd, mut h, from, std.num.min(from + CHUNK, size), mut buf)?
+    }
+    h.finish()
+}
+
+priv fn hash_parts(outs: [ScanOut], files: [FileRec], nodes: [Node], work: [Part], edges: bool, threads: u64, open_files: u64) -> Vec<PartsOut> needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let cursor: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    // Files that a worker has open at a time. Some are left for the rest of the program.
+    let room: u64 = if open_files > 64u64 { (open_files - 64u64) / threads } else { 1u64 }
+    let step: u64 = std.num.clamp(room, 1u64, if edges { 32u64 } else { 2u64 })
+    if work.len == 0u64 { return [] }
+    std.tasks.run_workers<PartsOut>(std.num.max(std.num.min(threads, work.len / step + 1u64), 1u64), |_k: u64| -> PartsOut {
+        let res: PartsOut = PartsOut { parts: [], warnings: std.bytes.Bytes.new() }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(READ)
+        let path: std.bytes.Bytes = std.bytes.Bytes.new()
+        let raws: [i32; 32] = [-1i32; 32]
+        loop {
+            let at: u64 = cursor.fetch_add(step, std.sync.Ordering.Relaxed)
+            if at >= work.len { break }
+            let end: u64 = std.num.min(at + step, work.len)
+            let base: u64 = res.parts.len()
+            for i in at..end {
+                let p: Part = work[i]
+                let nd: Node = nodes[p.node]
+                path_into(outs, files[nd.first], mut path)
+                raws[i - at] = try { open_part(path.view_of(), nd.size, p.chunk, edges)? } catch { std.os.Errno { code } => { p.code = code; -1i32 } }
+                res.parts.push(p)
+            }
+            for i in at..end {
+                let k: u64 = base + i - at
+                let nd: Node = nodes[work[i].node]
+                if res.parts[k].code == 0i32 {
+                    try { res.parts[k].dig = hash_open(raws[i - at], nd.size, work[i].chunk, edges, mut buf)? } catch { std.os.Errno { code } => { res.parts[k].code = code } }
+                }
+                if res.parts[k].code != 0i32 {
+                    path_into(outs, files[nd.first], mut path)
+                    warn(mut res.warnings, "can't read", path.view_of(), res.parts[k].code)
+                }
+            }
+        }
+        res
+    })
+}
+
+priv fn node_cmp(a: Node, b: Node) -> Ordering {
+    if a.size != b.size { return u64_cmp(b.size, a.size) }
+    let d: Ordering = digest_cmp(b.dig, a.dig)
+    if d is .Equal { u64_cmp(a.first, b.first) } else { d }
+}
+
+/// Keeps the nodes of `groups`, dropping unreadable ones.
+priv fn retain_groups(mut nodes: Vec<Node>, groups: Vec<Group>) {
+    let total: u64 = 0u64
+    for g in groups { total += g.count }
+    if total == nodes.len() && !any_failed(nodes) { return }
+    let kept: Vec<Node> = Vec.with_capacity(total)
+    for g in groups { for i in g.first..(g.first + g.count) { if !nodes[i].failed { kept.push(nodes[i]) } } }
+    nodes = kept
+}
+
+priv fn any_failed(nodes: Vec<Node>) -> bool {
+    for i in 0..nodes.len() { if nodes[i].failed { return true } }
+    false
+}
+
+priv fn retain_readable(mut nodes: Vec<Node>) {
+    if !any_failed(nodes) { return }
+    let kept: Vec<Node> = Vec.with_capacity(nodes.len())
+    for i in 0..nodes.len() { if !nodes[i].failed { kept.push(nodes[i]) } }
+    nodes = kept
+}
+
+/// `hashed` counts the reads that the cache couldn't save.
+pub struct Found { nodes: Vec<Node>, groups: Vec<Group>, hashed: u64 }
+
+pub fn find(c: GroupCfg, outs: [ScanOut], files: [FileRec], cache: Cache, today: u32, mut recs: Vec<CacheRec>, mut warnings: std.bytes.Bytes) -> Found needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let nodes: Vec<Node> = Vec.with_capacity(files.len)
+    let i: u64 = 0u64
+    while i < files.len {
+        let j: u64 = i + 1u64
+        while j < files.len && files[j].ino == files[i].ino && files[j].dev == files[i].dev && files[j].size == files[i].size { j += 1u64 }
+        nodes.push(Node { first: i, count: j - i, size: files[i].size, dig: ZERO_DIGEST, done: false, failed: false, rec: 0u64 })
+        i = j
+    }
+    retain_groups(mut nodes, runs(c, files, nodes.view_of(), false))
+    recs.reserve(nodes.len())
+    // Still in the order of the file list, which is the order of the cache.
+    for i in 0..nodes.len() {
+        nodes[i].rec = i
+        recs.push(CacheRec.of(files[nodes[i].first], today))
+    }
+    cache.fill(mut recs)
+    let hashed: u64 = 0u64
+    for pass in 0..2u64 {
+        let edges: bool = pass == 0u64
+        // The first pass starts with the groups that were just made.
+        if !edges { retain_groups(mut nodes, runs(c, files, nodes.view_of(), false)) }
+        let groups: Vec<Group> = runs(c, files, nodes.view_of(), false)
+        let work: Vec<Part> = []
+        for g in groups {
+            // A lone inode has nothing to be compared with.
+            if g.count < 2u64 { continue }
+            for n in g.first..(g.first + g.count) {
+                if nodes[n].done { continue }
+                let r: CacheRec = recs[nodes[n].rec]
+                let whole: bool = !edges || nodes[n].size <= WHOLE
+                if (r.flags & (if whole { HAS_FULL } else { HAS_EDGE })) != 0u32 {
+                    nodes[n].dig = if whole { r.full } else { r.edge }
+                    nodes[n].done = whole
+                    continue
+                }
+                let chunks: u64 = if edges { 1u64 } else { (nodes[n].size + CHUNK - 1u64) / CHUNK }
+                for k in 0..chunks { work.push(Part { node: n, chunk: k, dig: ZERO_DIGEST, code: 0i32 }) }
+            }
+        }
+        hashed += work.len()
+        let res: Vec<PartsOut> = hash_parts(outs, files, nodes.view_of(), work.view_of(), edges, c.threads, c.open_files)
+        let parts: Vec<Part> = Vec.with_capacity(work.len())
+        for r in res {
+            warnings.push_bytes(r.warnings.view_of())
+            for k in 0..r.parts.len() { parts.push(r.parts[k]) }
+        }
+        if !edges { parts.sort_by(|a: Part, b: Part| -> Ordering { if a.node != b.node { u64_cmp(a.node, b.node) } else { u64_cmp(a.chunk, b.chunk) } }) }
+        let at: u64 = 0u64
+        let digs: Vec<Digest> = []
+        while at < parts.len() {
+            let n: u64 = parts[at].node
+            digs.clear()
+            while at < parts.len() && parts[at].node == n {
+                if parts[at].code != 0i32 { nodes[n].failed = true }
+                digs.push(parts[at].dig)
+                at += 1u64
+            }
+            nodes[n].dig = combine(digs.view_of())
+            nodes[n].done = !edges || nodes[n].size <= WHOLE
+            if !nodes[n].failed {
+                let k: u64 = nodes[n].rec
+                if nodes[n].done { recs[k].full = nodes[n].dig; recs[k].flags |= HAS_FULL }
+                else { recs[k].edge = nodes[n].dig; recs[k].flags |= HAS_EDGE }
+            }
+        }
+        retain_readable(mut nodes)
+        // Already in order of size, so only files of one size need sorting.
+        let from: u64 = 0u64
+        while from < nodes.len() {
+            let to: u64 = from + 1u64
+            while to < nodes.len() && nodes[to].size == nodes[from].size { to += 1u64 }
+            if to - from > 1u64 { std.slice.sort_by(mut nodes.items.slice_mut(from, to), |a: Node, b: Node| -> Ordering { node_cmp(a, b) }) }
+            from = to
+        }
+    }
+    let groups: Vec<Group> = runs(c, files, nodes.view_of(), true)
+    Found { nodes, groups, hashed }
+}
