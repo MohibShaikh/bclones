@@ -17,6 +17,9 @@ pub struct FileRec {
     nlink: u32,
     /// 512-byte blocks on disk.
     blocks: u64,
+    uid: u32,
+    gid: u32,
+    mode: u16,
 }
 
 @derive(Copy)
@@ -29,7 +32,11 @@ pub struct ScanOut {
     files: Vec<FileRec>,
     warnings: std.bytes.Bytes,
     seen: u64,
+    /// `node_modules` folders that `save` leaves alone, and why.
+    left: Vec<Left> = [],
 }
+
+pub struct Left { path: std.bytes.Bytes, why: u8 }
 
 pub fn ScanOut.new() -> ScanOut {
     ScanOut { dir_bytes: std.bytes.Bytes.new(), dirs: [], names: std.bytes.Bytes.new(), files: [], warnings: std.bytes.Bytes.new(), seen: 0u64 }
@@ -46,7 +53,16 @@ pub struct Job {
     /// a `!` line can't take back what a file further up ignores.
     ignores: Vec<IgnoreFile> = [],
     pkg: u8 = OUTSIDE,
+    /// Why the packages below have to stay as they are, or `FREE`.
+    why: u8 = FREE,
+    /// Number of the mount, for searches of packages. A folder can be mounted a second time.
+    mount: u64 = 0u64,
 }
+
+pub const FREE: u8 = 0u8
+pub const PATCHED: u8 = 1u8
+pub const TRACKED: u8 = 2u8
+pub const CACHE: u8 = 3u8
 
 /// With `ScanCfg.packages`: where a folder is, seen from `node_modules`.
 pub const OUTSIDE: u8 = 0u8
@@ -62,6 +78,8 @@ pub struct ScanCfg {
     max: u64,
     /// Only files below a `node_modules` folder.
     packages: bool = false,
+    /// Of those, only files that nobody edits: for `save`.
+    share: bool = false,
 }
 
 pub fn warn(mut out: std.bytes.Bytes, what: str, path: [u8], code: i32) {
@@ -72,7 +90,10 @@ pub fn warn(mut out: std.bytes.Bytes, what: str, path: [u8], code: i32) {
 }
 
 /// What a scan asks about a file: `STATX_LITE` with both times.
-pub const STAT_MASK: u32 = std.os.STATX_LITE_MTIME | 128u32
+pub const STAT_MASK: u32 = std.os.STATX_LITE_MTIME | 128u32 | 2u32 | 8u32 | 16u32
+
+/// Asks statx for the number of the mount, which lands in the first spare field.
+pub const MOUNT_MASK: u32 = 4096u32
 
 pub fn stx_mtime(s: std.os.StatxBuf) -> i64 { s.mtime_sec * 1_000_000_000i64 + s.mtime_nsec.to_i64() }
 pub fn stx_ctime(s: std.os.StatxBuf) -> i64 { s.ctime_sec * 1_000_000_000i64 + s.ctime_nsec.to_i64() }
@@ -84,6 +105,141 @@ pub fn name_kept(names: Vec<str>, name: [u8]) -> bool {
 }
 
 pub fn stx_dev(s: std.os.StatxBuf) -> u64 { (s.dev_major.to_u64() << 32u64) | s.dev_minor.to_u64() }
+
+/// Whether a name inside `node_modules` belongs to a tool, and isn't a folder with packages.
+pub fn hidden_cache(name: [u8]) -> bool { name.len > 0u64 && name[0u64] == '.' && !std.bytes.eq(name, b".pnpm") && !std.bytes.eq(name, b".bun") && !std.bytes.eq(name, b".store") }
+
+/// Whether a folder name in `path` is one of those.
+pub fn in_cache(path: [u8]) -> bool {
+    let at: u64 = 0u64
+    while at < path.len {
+        let e: u64 = std.num.min(std.bytes.find_byte(path, at, path.len, '/'), path.len)
+        if hidden_cache(path[at..e]) { return true }
+        at = e + 1u64
+    }
+    false
+}
+
+/// Whether the last part of `path` is `node_modules`.
+priv fn is_modules(path: [u8]) -> bool { path.len >= 13u64 && std.bytes.eq(path[(path.len - 13u64)..path.len], b"/node_modules") }
+
+/// Whether the project in `dir` changes its installed packages: with a `patches` folder, Yarn's
+/// `.yarn/patches`, or a patch tool named in its manifest. Such edits can happen in place.
+pub fn patches_packages(dir: [u8]) -> bool needs { std.os.Libc } {
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    let stx: std.os.StatxBuf = std.os.zero_statx()
+    let project: bool = false
+    let named: bool = false
+    for i in 0..2u64 {
+        join_into(mut p, dir, (if i == 0u64 { "package.json" } else { "pnpm-workspace.yaml" }))
+        let text: std.bytes.Bytes = std.bytes.Bytes.new()
+        let there: bool = try {
+            let fd: std.os.Fd = open_path(p.view_of(), std.os.O_RDONLY | std.os.O_NONBLOCK, 0u32)?
+            defer std.os.close_quiet(move fd)
+            while text.len() < 4_194_304u64 && text.read_from_fd(fd, 65_536u64)? > 0u64 {}
+            true
+        } catch { _ => false }
+        if there {
+            project = true
+            if has_text(text.view_of(), "patchedDependencies") || has_text(text.view_of(), "patch-package") || has_text(text.view_of(), "\"patch:") { named = true }
+        }
+    }
+    join_into(mut p, dir, b"node_modules")
+    if !project && !(try { lstat(p.view_of(), mut stx)?; true } catch { _ => false }) { return false }
+    if named { return true }
+    for i in 0..2u64 {
+        join_into(mut p, dir, (if i == 0u64 { "patches" } else { ".yarn/patches" }))
+        if (try { lstat(p.view_of(), mut stx)?; true } catch { _ => false }) { return true }
+    }
+    false
+}
+
+priv fn has_text(b: [u8], what: str) -> bool {
+    let w: [u8] = what
+    let i: u64 = 0u64
+    while i + w.len <= b.len {
+        i = std.bytes.find_byte(b, i, b.len, w[0u64])
+        if i + w.len > b.len { return false }
+        if std.bytes.eq(b[i..(i + w.len)], w) { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Whether git has files in a `node_modules` folder of the repository or worktree in `dir`. Those
+/// are source code, whatever the folder is called.
+pub fn tracks_packages(dir: [u8]) -> bool needs { std.os.Libc, Sys } {
+    let git: std.bytes.Bytes = std.bytes.Bytes.new()
+    join_into(mut git, dir, b".git")
+    let stx: std.os.StatxBuf = std.os.zero_statx()
+    if !(try { lstat(git.view_of(), mut stx)?; true } catch { _ => false }) { return false }
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    let here: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer { let _ = std.os.DirFd.into_raw(move here) }
+    if (stx.mode & 0xF000u16) == 0x8000u16 {
+        // A worktree or submodule names its folder here.
+        if read_file_at(here, git.view_of(), mut text) != 0i32 || !(text.len() > 8u64 && std.bytes.eq(text.view_range(0u64, 8u64), b"gitdir: ")) { return true }
+        let to: std.bytes.Bytes = copy_bytes(text.view_range(8u64, trimmed(text.view_of())))
+        if to.len() == 0u64 { return true }
+        if to.byte(0u64) == '/' { git = to } else { join_into(mut git, dir, to.view_of()) }
+    }
+    let index: std.bytes.Bytes = std.bytes.Bytes.new()
+    join_into(mut index, git.view_of(), b"index")
+    text.clear()
+    let code: i32 = read_file_at(here, index.view_of(), mut text)
+    // No index means no files yet. One that can't be read may say anything.
+    if code == NO_FILE { return false }
+    if code != 0i32 { return true }
+    // Part of the names may be in another file.
+    git.push_byte(0u8)
+    if Sys.has_start(git.view_of(), b"sharedindex.\x00") != 0i32 { return true }
+    if text.len() > 12u64 && text.byte(7u64) == 4u8 { has_text(text.view_of(), "node_modules/") || index_v4_tracks(text.view_of()) } else { has_text(text.view_of(), "node_modules/") }
+}
+
+/// Version 4 of the index writes only the end of a name that starts like the one before. True also
+/// when it can't be understood.
+priv fn index_v4_tracks(b: [u8]) -> bool {
+    let count: u64 = (b[8u64].to_u64() << 24u64) | (b[9u64].to_u64() << 16u64) | (b[10u64].to_u64() << 8u64) | b[11u64].to_u64()
+    let name: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = 12u64
+    for _ in 0..count {
+        // Forty bytes of times and numbers, a hash of twenty, and flags, which may go on.
+        if at + 64u64 > b.len { return true }
+        let more: bool = (b[at + 60u64] & 0x40u8) != 0u8
+        at += if more { 64u64 } else { 62u64 }
+        // How much of the last name goes away, in git's own way of writing numbers.
+        let c: u8 = b[at]
+        at += 1u64
+        let drop: u64 = (c & 0x7Fu8).to_u64()
+        while (c & 0x80u8) != 0u8 {
+            if at >= b.len || drop > 100_000u64 { return true }
+            c = b[at]
+            at += 1u64
+            drop = ((drop + 1u64) << 7u64) | (c & 0x7Fu8).to_u64()
+        }
+        let e: u64 = if at < b.len { std.bytes.find_byte(b, at, b.len, 0u8) } else { b.len }
+        if drop > name.len() || e >= b.len { return true }
+        name.truncate(name.len() - drop)
+        name.push_bytes(b[at..e])
+        at = e + 1u64
+        if has_text(name.view_of(), "node_modules/") { return true }
+    }
+    false
+}
+
+/// Why packages below `path` have to stay as they are, from what is in that folder or above it.
+pub fn why_above(path: [u8]) -> u8 needs { std.os.Libc, Sys } {
+    let n: u64 = path.len
+    while n > 0u64 {
+        if patches_packages(path[0u64..n]) { return PATCHED }
+        if tracks_packages(path[0u64..n]) { return TRACKED }
+        while n > 0u64 && path[n - 1u64] != '/' { n -= 1u64 }
+        if n > 0u64 { n -= 1u64 }
+    }
+    if patches_packages(b"/") { return PATCHED }
+    if tracks_packages(b"/") { return TRACKED }
+    FREE
+}
 
 priv fn join_into(mut out: std.bytes.Bytes, dir: [u8], name: [u8]) {
     out.clear()
@@ -117,15 +273,15 @@ pub fn read_file_at(dir: std.os.DirFd, name: [u8], mut out: std.bytes.Bytes) -> 
 }
 
 priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut sc: Scratch, mut out: ScanOut, mut stack: std.VecDeque<Job>) -> u64
-    needs { std.os.Libc, walk.DarwinBulkSys }
+    needs { std.os.Libc, walk.DarwinBulkSys, Sys }
 {
     let made: u64 = 0u64
     let code: i32 = try {
         let dir: std.os.DirFd = std.os.DirFd.open_dir_bytes(job.path.view_of())?
         defer std.os.DirFd.close_quiet(move dir)
         if cfg.one_fs {
-            dir.borrow_dir().statx_self(std.os.STATX_LITE, mut sc.stx)?
-            if stx_dev(sc.stx) != job.dev { return 0u64 }
+            dir.borrow_dir().statx_self(std.os.STATX_LITE | MOUNT_MASK, mut sc.stx)?
+            if stx_dev(sc.stx) != job.dev || (cfg.packages && sc.stx.spare[0u64] != job.mount) { return 0u64 }
         }
         let lc: walk.RawListConfig = walk.RawListConfig { scan_ignore_dots: !cfg.no_ignore, sort_entries: false, files_and_dirs_only: true, drop_hidden: !cfg.hidden, nul_terminate: true }
         let dots: walk.DirMeta = walk.list_dir_raw(dir, lc, |_n: [u8]| -> bool { true }, mut sc.dent, mut sc.names, mut sc.items)?
@@ -139,6 +295,24 @@ priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut 
             let own: IgnoreFile = IgnoreFile.parse(data.view_of(), full)
             if own.rules.len() > 0u64 { job.ignores.push(own) }
         }
+        if cfg.share && job.pkg == INSIDE {
+            // A repository in here is somebody's work. And Yarn 1 keeps its cache in folders that
+            // look like projects.
+            for i in 0..sc.items.len() {
+                let n: walk.RawDirItem = sc.items[i]
+                let name: [u8] = sc.names.view_range(n.off.to_u64(), n.off.to_u64() + n.len.to_u64())
+                if std.bytes.eq(name, b".git") { out.left.push(Left { path: copy_bytes(job.path.view_of()), why: TRACKED }); return 0u64 }
+                if std.bytes.eq(name, b".yarn-metadata.json") || std.bytes.eq(name, b".yarn-tarball.tgz") { return 0u64 }
+            }
+        }
+        if cfg.share && job.pkg == OUTSIDE {
+            for i in 0..sc.items.len() {
+                let n: walk.RawDirItem = sc.items[i]
+                let name: [u8] = sc.names.view_range(n.off.to_u64(), n.off.to_u64() + n.len.to_u64())
+                if job.why == FREE && (std.bytes.eq(name, b"package.json") || std.bytes.eq(name, b"pnpm-workspace.yaml") || std.bytes.eq(name, b"node_modules")) && patches_packages(job.path.view_of()) { job.why = PATCHED }
+                if std.bytes.eq(name, b".git") && tracks_packages(job.path.view_of()) { job.why = TRACKED }
+            }
+        }
         let dir_id: u32 = std.u32.MAX
         out.seen += sc.items.len()
         for i in 0..sc.items.len() {
@@ -151,7 +325,19 @@ priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut 
                 let name: [u8] = sc.names.view_range(a, e)
                 if job.pkg == OUTSIDE {
                     if !is_dir || std.bytes.eq(name, b".git") { continue }
-                    if std.bytes.eq(name, b"node_modules") { pkg = INSIDE }
+                    // Where npm, Yarn, bun, pnpm and others keep what they install from.
+                    if cfg.share && (std.bytes.eq(name, b".cache") || std.bytes.eq(name, b".npm") || std.bytes.eq(name, b".yarn") || std.bytes.eq(name, b".bun") || std.bytes.eq(name, b".pnpm-store")) { continue }
+                    if std.bytes.eq(name, b"node_modules") {
+                        if job.why != FREE {
+                            join_into(mut sc.path, job.path.view_of(), name)
+                            out.left.push(Left { path: copy_bytes(sc.path.view_of()), why: job.why })
+                            continue
+                        }
+                        pkg = INSIDE
+                    }
+                } else if cfg.share && hidden_cache(name) && (is_dir || is_modules(job.path.view_of())) {
+                    // Caches and lock files, which tools rewrite in place. And our own temporary names.
+                    continue
                 }
             }
             if job.ignores.len() > 0u64 {
@@ -164,7 +350,7 @@ priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut 
                 if job.depth.to_u64() + 1u64 > cfg.depth { continue }
                 let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(full + e - a + 2u64)
                 join_into(mut p, job.path.view_of(), sc.names.view_range(a, e))
-                stack.push_back(Job { path: p, base: job.base, depth: job.depth + 1u32, root: job.root, dev: job.dev, ignores: job.ignores.clone(), pkg })
+                stack.push_back(Job { path: p, base: job.base, depth: job.depth + 1u32, root: job.root, dev: job.dev, ignores: job.ignores.clone(), pkg, why: job.why, mount: job.mount })
                 made += 1u64
                 continue
             }
@@ -183,7 +369,7 @@ priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut 
             }
             let off: u64 = out.names.len()
             out.names.push_bytes(sc.names.view_range(a, e))
-            out.files.push(FileRec { size: sc.stx.size, dev: stx_dev(sc.stx), ino: sc.stx.ino, name_off: off, name_len: it.len, dir: dir_id, worker, root: job.root, mtime: stx_mtime(sc.stx), ctime: stx_ctime(sc.stx), nlink: sc.stx.nlink, blocks: sc.stx.blocks })
+            out.files.push(FileRec { size: sc.stx.size, dev: stx_dev(sc.stx), ino: sc.stx.ino, name_off: off, name_len: it.len, dir: dir_id, worker, root: job.root, mtime: stx_mtime(sc.stx), ctime: stx_ctime(sc.stx), nlink: sc.stx.nlink, blocks: sc.stx.blocks, uid: sc.stx.uid, gid: sc.stx.gid, mode: sc.stx.mode })
         }
         0i32
     } catch { std.os.Errno { code } => code }
@@ -192,7 +378,7 @@ priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut 
 }
 
 priv fn scan_worker(cfg: ScanCfg, names: Vec<str>, worker: u32, ch: std.sync.Channel<Job>, pending: std.sync.Atomic<u64>, idle: std.sync.Atomic<u64>) -> ScanOut
-    needs { std.os.Libc, walk.DarwinBulkSys }
+    needs { std.os.Libc, walk.DarwinBulkSys, Sys }
 {
     let out: ScanOut = ScanOut.new()
     let sc: Scratch = Scratch { dent: std.bytes.Bytes.new(), names: std.bytes.Bytes.new(), items: [], stx: std.os.zero_statx(), path: std.bytes.Bytes.new(), states: States.new() }
@@ -219,7 +405,7 @@ priv fn scan_worker(cfg: ScanCfg, names: Vec<str>, worker: u32, ch: std.sync.Cha
 }
 
 pub fn scan(cfg: ScanCfg, names: Vec<str>, move roots: Vec<Job>, threads: u64) -> Vec<ScanOut>
-    needs { std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys }
+    needs { std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, Sys }
 {
     if roots.len() == 0u64 { return [] }
     let pending: std.sync.Atomic<u64> = std.sync.Atomic.new(roots.len())

@@ -40,7 +40,7 @@ try:
     text = run("waste", d).stdout; ok(len(text) < 1500, "long answer"); e = T + "/empty"; os.mkdir(e); ok(json.loads(run("waste", "--json", e).stdout)["wasted_bytes"] == 0 and "No package" in run("waste", e).stdout, "an empty folder")
     os.chmod(d, 0o755); shut = d + "/node_modules/no"; os.makedirs(shut); os.chmod(shut, 0); p = run("waste", "--json", d); ok(p.returncode == 0 and json.loads(p.stdout)["unread"] == 1 and "no" in p.stderr, "an unreadable folder isn't mentioned"); os.chmod(shut, 0o755)
     for a in (["waste", "--json", "/nope"], ["waste", "--json"], ["waste", "--json", "--apply", d]): p = run(*a); ok(p.returncode == 2 and "error" in json.loads(p.stdout), f"no JSON error for {a}")
-    for a in (["save", d], ["undo"], ["save", "--apply", d]): ok(run(*a).returncode == 2, f"{a[0]} does something")
+    ok(run("save", d).returncode == 0 and run("undo").returncode == 2, "a preview, and an undo of nothing")
     ok(snap()[0] and not os.listdir(T + "/home"), "something was left in the home folder")
     print(f"{fails} failures")
 finally: sp.run(["chmod", "-R", "u+rwX", T]); shutil.rmtree(T)

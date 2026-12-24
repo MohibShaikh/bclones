@@ -1,28 +1,39 @@
 ---
 name: bclones
-description: Show how much disk space duplicate node_modules files take, or list duplicate files. Use when the disk is full or nearly full, when the user asks what wastes space across projects or git worktrees, or asks for duplicate files. It only reads and can't free space itself.
+description: Free disk space taken by duplicate node_modules files across projects and git worktrees, with undo, or list duplicate files. Use when the disk is full or nearly full, when the user asks what wastes space in their projects, or asks for duplicate files.
 ---
 
 # bclones
 
-How much space do equal package files waste, and where?
+Preview. It changes nothing:
 
-    bclones waste --json --top 10 ~/projects
+    bclones save --json --top 5 ~/projects
 
-- `wasted_bytes`: disk space of all copies but one of each file. Copies that also have a name elsewhere, as with pnpm, don't count.
-- `projects`: folders with the most extra copies, in bytes. It says where copies are, not which projects are unused.
-- `unread`: things that couldn't be read. Standard error names the first five.
+Tell the user `freeable_bytes`, the top `projects`, and `left_alone` if there is any. Then ask. Only if they agree:
 
-Exit status: 0 done, 2 nothing was done and the answer is `{"error": "..."}`. It never prompts and never changes a file.
+    bclones save --apply --json ~/projects
 
-To free space, suggest these to the user, and let them decide:
+It never prompts, so the question is yours to ask. Tell the user before:
 
-- Delete the `node_modules` of projects that they don't use now. A new install brings it back. First check for hand-made changes, such as a `patches` folder.
-- Install with pnpm, which keeps one copy of each file.
-- Remove git worktrees that are done, with `git worktree remove`.
+- Equal files become hard links. A write in place to one of them shows up in every project that shares it.
+- Dev servers and installs in these projects should be stopped first.
+- Projects that run in containers, or that shouldn't trust each other, don't belong in one save.
+- Deleting the `node_modules` of a project that they don't use now frees more. That is for them to decide.
 
-Duplicate files of any kind:
+Exit status: 0 done, 1 done in part, 2 nothing done and the answer is `{"error": "..."}`. After 1, look at `errors`, `stopped` and `log_error`. If there is no answer at all, assume that files were shared, and look at `bclones undo`.
 
-    bclones group -f json -o /tmp/dupes.json PATH
+Take back the last save:
 
-Write the report to a file, because it can be hundreds of megabytes. Then read `.header.stats`. Never delete files from a report without asking, and never use `--cache` for a report that something will be deleted from.
+    bclones undo --json
+
+It worked if `complete` is true. If not:
+
+- `still_shared`: not restored. The disk may be full. Make room and run it again.
+- `moved`: files that aren't where the save left them, and may still share. Ask the user whether they moved, renamed or deleted a project, or linked files themselves. After a move, move it back and run undo again. Else `bclones undo --forget` puts the log away, if they agree.
+- `log_whole` is false: the save was cut off, so files that the log doesn't list may still share. The log is kept.
+
+After a save, don't edit files in `node_modules` in place. Copy the file, edit the copy, and move it over the original.
+
+How much all copies take, also those that `save` leaves alone: `bclones waste --json PATH`.
+
+Duplicate files of any kind: `bclones group -f json -o /tmp/dupes.json PATH`. The report can be hundreds of megabytes, so read `.header.stats` first. Never delete files from a report without asking, and never use `--cache` for such a report.

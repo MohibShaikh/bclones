@@ -54,7 +54,7 @@ pub fn IgnoreFile.parse(data: [u8], base: u64) -> IgnoreFile {
 }
 
 /// Length of `s` without white space at its end.
-priv fn trimmed(s: [u8]) -> u64 {
+pub fn trimmed(s: [u8]) -> u64 {
     let n: u64 = s.len
     loop {
         if n > 0u64 && (s[n - 1u64] == ' ' || (s[n - 1u64] >= 9u8 && s[n - 1u64] <= 13u8)) { n -= 1u64; continue }

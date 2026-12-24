@@ -43,6 +43,12 @@ priv fn dir_path(path: [u8]) -> std.bytes.Bytes needs { std.os.Libc } fails { st
     copy_bytes(buf.view_of()[0u64..n])
 }
 
+priv fn open_path(path: [u8], flags: i32, mode: u32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer { let _ = std.os.DirFd.into_raw(move cwd) }
+    cwd.open_at_bytes(path, flags, mode)?
+}
+
 priv fn split_leaf(p: [u8]) -> (u64, u64) {
     let i: u64 = p.len
     while i > 0u64 && p[i - 1u64] != '/' { i -= 1u64 }
@@ -98,7 +104,7 @@ priv fn as_typed(base: [u8], raw: [u8], real: [u8]) -> bool {
 }
 
 priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, PassOn }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, PassOn, Sys }
 {
     let t0: u64 = std.perf.now_ns()
     let began: i64 = std.sys.Clock.wall().ns
@@ -173,7 +179,7 @@ priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
                     if name_kept(o.names, name) && !skipped(global, !o.hidden, full.view_of(), false, mut states) {
                         let off: u64 = loose.names.len()
                         loose.names.push_bytes(name)
-                        loose.files.push(FileRec { size: stx.size, dev: stx_dev(stx), ino: stx.ino, name_off: off, name_len: name.len.to_u32(), dir: loose.dirs.len().to_u32(), worker: 0u32, root: i.to_u32(), mtime: stx_mtime(stx), ctime: stx_ctime(stx), nlink: stx.nlink, blocks: stx.blocks })
+                        loose.files.push(FileRec { size: stx.size, dev: stx_dev(stx), ino: stx.ino, name_off: off, name_len: name.len.to_u32(), dir: loose.dirs.len().to_u32(), worker: 0u32, root: i.to_u32(), mtime: stx_mtime(stx), ctime: stx_ctime(stx), nlink: stx.nlink, blocks: stx.blocks, uid: stx.uid, gid: stx.gid, mode: stx.mode })
                         loose.dirs.push(Span { off: loose.dir_bytes.len(), len: p.len() })
                         loose.dir_bytes.push_bytes(p.view_of())
                     }
@@ -236,10 +242,12 @@ priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.os.Argv, std.tasks.Tasks = std.tasks.PoolTasks, walk.DarwinBulkSys, PassOn } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.os.Argv, std.tasks.Tasks = std.tasks.PoolTasks, walk.DarwinBulkSys, PassOn, Sys } {
         std.sys.Process.ignore_sigpipe()
         let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
         if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"waste") { return waste_main(args) }
+        if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"save") { return save_main(args) }
+        if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"undo") { return undo_main(args) }
         let parsed: Result<Options, Fault> = try parse(args)
         match move parsed {
             .Ok(o) => run(move o, args),

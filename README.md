@@ -1,18 +1,36 @@
 # bclones
 
-Shows how much disk space your projects waste on the same package files, over and over. Also finds duplicate files of any kind. It only reads. Written in [Blood](https://blood-lang.org).
+Your projects keep the same package files over and over. bclones finds them, frees the space, and can take it back. Written in [Blood](https://blood-lang.org).
 
 ```
-$ bclones waste --top 3 ~/projects
-25.3 GB is taken by package files that you have more than once: 1,322,072 copies.
+$ bclones save --top 3 ~/projects
+Up to 21.6 GB can be freed: 1,096,860 package files are copies of others.
 
-     1.1 GB  /home/me/projects/shop/frontend
-   937.8 MB  /home/me/projects/speed-test/c
-   835.1 MB  /home/me/projects/speed-test/a
-    22.4 GB  in 240 more
+   969.6 MB  /home/me/projects/shop/frontend
+   936.7 MB  /home/me/projects/speed-test/c
+   769.1 MB  /home/me/projects/speed-test/a
+    18.9 GB  in 102 more
+
+$ bclones save --apply ~/projects
+$ bclones undo
 ```
 
-That is my laptop, with other names. Every project and every git worktree has its own `node_modules`. bclones doesn't delete anything. To get the space back, delete the `node_modules` of projects that you don't use now, or install with pnpm, which keeps one copy of each file.
+That preview is from my laptop, with other names.
+
+`save` is a preview until you add `--apply`. Then equal files in `node_modules` folders become hard links to one copy, as in pnpm. It compares every byte first, writes an undo log before it touches a file, waits until the copy that stays is on the disk, and never touches files outside `node_modules`. `bclones waste` counts all copies, also those that `save` leaves alone.
+
+**Already on [fclones](https://github.com/pkolaczk/fclones)?** bclones works next to it. `bclones group` takes its options and writes its reports, so `alias fclones=bclones` keeps working, and bclones hands over what it doesn't do itself. New here are `waste`, `save` with its rules for `node_modules`, and `undo`. For removing, moving or linking other duplicates, you still need fclones. [How they fit together](docs/fclones.md)
+
+## Know this before `--apply`
+
+- **A write in place reaches every project that shares the file.** Package managers replace files, so installs are safe. Some install scripts rewrite files, and so can you in an editor. Run `bclones undo` before you edit packages by hand.
+- **Don't share projects that shouldn't trust each other.** Code in a container with one project mounted could change the packages of the others.
+- **A shared file has one modification time and one set of permissions.** So some files get another date, which build caches and backups may notice, and a `chmod` reaches all projects.
+- **Stop dev servers and installs first.** A program that has a file open goes on with the old one, and what it writes there is lost.
+- **`undo` needs the freed space again.** It takes back the last save, and then the one before. Files that an install replaced meanwhile stay as they are.
+- **`save` leaves some things alone:** projects that patch their packages, repositories with `node_modules` in git, the stores and caches of package managers, tool caches, and files whose owner, permissions or labels differ. It lists the first two. It also stops on overlay file systems, as in container images, where sharing costs space.
+
+If you don't need a project now, deleting its `node_modules` frees more.
 
 ## Duplicates of any kind
 
@@ -20,13 +38,13 @@ That is my laptop, with other names. Every project and every git worktree has it
 bclones group ~/Pictures
 ```
 
-`group` takes the options of [fclones](https://github.com/pkolaczk/fclones) and writes the same reports, so fclones can act on them:
+The report works as input for fclones:
 
 ```sh
 bclones group ~/Pictures | fclones remove --dry-run
 ```
 
-bclones compares files by BLAKE3 hashes and reads them anew each time. With `--cache` it trusts hashes from earlier runs, which is faster. Don't use that before you delete something. [Using it with fclones](docs/fclones.md)
+bclones compares files by BLAKE3 hashes and reads them anew each time. With `--cache` it trusts hashes from earlier runs, which is faster. Don't use that before you delete something.
 
 Agents get a [skill](skills/bclones/SKILL.md), short JSON answers and no prompts.
 
@@ -35,9 +53,9 @@ Agents get a [skill](skills/bclones/SKILL.md), short JSON answers and no prompts
 Linux on x86-64 only, with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35) and a CPU from Intel Haswell or AMD Zen on. Not for macOS, ARM or Alpine.
 
 ```sh
-f=bclones-0.1.0-linux-x86_64
-curl -LO https://github.com/MohibShaikh/bclones/releases/download/v0.1.0/$f.tar.gz
-curl -LO https://github.com/MohibShaikh/bclones/releases/download/v0.1.0/$f.tar.gz.sha256
+f=bclones-0.2.0-linux-x86_64
+curl -LO https://github.com/MohibShaikh/bclones/releases/download/v0.2.0/$f.tar.gz
+curl -LO https://github.com/MohibShaikh/bclones/releases/download/v0.2.0/$f.tar.gz.sha256
 sha256sum -c $f.tar.gz.sha256 && tar xzf $f.tar.gz
 install -D $f/bclones ~/.local/bin/bclones
 ```
@@ -48,9 +66,9 @@ For Claude Code, if you use it: `mkdir -p ~/.claude/skills && cp -r $f/skills/bc
 
 `./build.sh` needs Blood 0.0.22, clang 16 or newer and lld. `./dev.sh ./build.sh` does it in a Docker container instead.
 
-`tools/test.sh path/to/fclones` compares bclones with fclones 0.35.0 on thousands of random ignore files, and on hundreds of random folders with random options and git settings. It also checks the counts of `waste` and that nothing is written.
+`tools/test.sh path/to/fclones` compares bclones with fclones 0.35.0 on thousands of random ignore files, and on hundreds of random folders with random options and git settings. It also checks that `group` and `waste` write nothing, and tries to make `save` and `undo` lose something: it kills them at every step, cuts the power of a virtual computer, damages their logs, fills the disk, and changes files at the worst moment. It needs python3, cc, git, strace and docker.
 
-Blood is pre-alpha, and this is a first release. If a report looks wrong, please open an issue.
+Blood is pre-alpha, so start with one folder. If a report looks wrong, please open an issue.
 
 ## License
 

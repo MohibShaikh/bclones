@@ -3,9 +3,10 @@ namespace bclones
 
 pub const WASTE_HELP: str = "bclones waste: show how much space equal files in node_modules folders take\n\nusage: bclones waste [--json] [--top N] PATH...\n\n      --json       one JSON object, also for errors\n      --top N      number of projects to list (default 10)\n      --cache      remember hashes, and trust those from earlier runs\n  -t, --threads N  number of threads\n\nIt changes nothing. Of files with the same content, all but one count as waste. Hard\nlinks to one file count once. A file that also has a name outside these folders,\nsuch as in the store of pnpm, never counts, because deleting it frees nothing.\nOther file systems below PATH are skipped.\n\nexit status: 0 done, 2 nothing done. What couldn't be read is on standard error.\n"
 
-pub struct WasteOptions { paths: Vec<std.bytes.Bytes> = [], json: bool = false, cache: bool = false, top: u64 = 10u64, threads: u64 = 0u64 }
+/// `apply` is for `save` alone.
+pub struct WasteOptions { paths: Vec<std.bytes.Bytes> = [], apply: bool = false, json: bool = false, cache: bool = false, top: u64 = 10u64, threads: u64 = 0u64 }
 
-pub fn parse_waste(args: Vec<std.bytes.Bytes>) -> WasteOptions fails { Fault } {
+pub fn parse_waste(args: Vec<std.bytes.Bytes>, save: bool) -> WasteOptions fails { Fault } {
     let o: WasteOptions = WasteOptions {}
     let i: u64 = 1u64
     let only_paths: bool = false
@@ -15,6 +16,7 @@ pub fn parse_waste(args: Vec<std.bytes.Bytes>) -> WasteOptions fails { Fault } {
         if only_paths || w.len < 2u64 || w[0u64] != '-' { o.paths.push(copy_bytes(w)); continue }
         let s: str = try { std.bytes.to_str(w)? } catch { _ => usage<str>("an option isn't valid UTF-8")? }
         if s == "--" { only_paths = true; continue }
+        if save && s == "--apply" { o.apply = true; continue }
         if s == "--json" { o.json = true; continue }
         if s == "--cache" { o.cache = true; continue }
         if s == "--help" || s == "-h" { fail Fault.Help }
@@ -155,21 +157,18 @@ priv fn print_some(w: [u8]) -> u64 needs { std.os.Libc } {
     lines
 }
 
-pub fn waste_main(args: Vec<std.bytes.Bytes>) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, PassOn }
+/// What a search of `node_modules` folders found.
+pub struct Looked { outs: Vec<ScanOut>, files: Vec<FileRec>, found: Found, left: Vec<Left>, warnings: std.bytes.Bytes, threads: u64 }
+
+/// The search that `waste` and `save` have in common. `share` leaves out what `save` can't touch.
+pub fn look(o: WasteOptions, share: bool) -> Result<Looked, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, PassOn, Sys }
 {
-    let parsed: Result<WasteOptions, Fault> = try parse_waste(args)
-    let o: WasteOptions = match move parsed {
-        .Ok(v) => v,
-        .Err(Fault.Usage { msg }) => return stop(wants_json(args), "$msg; see bclones waste --help"),
-        .Err(Fault.Refused { msg }) => return stop(wants_json(args), msg),
-        .Err(_) => { try { std.sys.Stdio.write_out(WASTE_HELP)? } catch { _ => () }; return 0u8 },
-    }
-    if o.paths.len() == 0u64 { return stop(o.json, "no paths given; try: bclones waste .") }
     let began: i64 = std.sys.Clock.wall().ns
     let threads: u64 = std.num.clamp(if o.threads > 0u64 { o.threads } else { std.os.cpu_count() }, 1u64, 64u64)
     let jobs: Vec<Job> = []
     let spinning: bool = false
+    let left: Vec<Left> = []
     for i in 0..o.paths.len() {
         let raw: [u8] = o.paths[i].view_of()
         let stx: std.os.StatxBuf = std.os.zero_statx()
@@ -179,21 +178,50 @@ pub fn waste_main(args: Vec<std.bytes.Bytes>) -> u8
             lstat(p.view_of(), mut stx)?
             if !spinning { spinning = rotational(stx_dev(stx)) }
             let n: u64 = p.len()
+            let own: std.os.DirFd = std.os.DirFd.open_dir_bytes(p.view_of())?
+            defer std.os.DirFd.close_quiet(move own)
+            own.borrow_dir().statx_self(STAT_MASK | MOUNT_MASK, mut stx)?
+            let mount: u64 = stx.spare[0u64]
+            for k in 0..jobs.len() {
+                if share && jobs[k].dev == stx_dev(stx) && jobs[k].mount != mount { w.push_str("bclones: these paths are on two mounts of one file system, so the same file could count twice. Use one of them\n") }
+            }
             let inside: bool = project_len(p.view_of()) < n
-            jobs.push(Job { path: p, base: n, depth: 0u32, root: i.to_u32(), dev: stx_dev(stx), pkg: if inside { INSIDE } else { OUTSIDE } })
+            // The project may start above the folder that was named.
+            let why: u8 = if share { why_above(p.view_range(0u64, project_len(p.view_of()))) } else { FREE }
+            if share && inside && in_cache(p.view_range(project_len(p.view_of()), n)) { why = CACHE }
+            if inside && why != FREE { left.push(Left { path: p, why }); continue }
+            jobs.push(Job { path: p, base: n, depth: 0u32, root: i.to_u32(), dev: stx_dev(stx), pkg: if inside { INSIDE } else { OUTSIDE }, why, mount })
         } catch { std.os.Errno { code } => warn(mut w, "can't read the folder", raw, code) }
-        if w.len() > 0u64 { return stop(o.json, (try { std.bytes.to_str(w.view_range(9u64, w.len() - 1u64))? } catch { _ => "can't read a folder" })) }
+        if w.len() > 0u64 { return .Err((try { std.bytes.to_str(w.view_range(9u64, w.len() - 1u64))? } catch { _ => "can't read a folder" })) }
     }
-    let cfg: ScanCfg = ScanCfg { depth: 0xffff_ffffu64, hidden: true, no_ignore: true, one_fs: true, min: 1u64, max: std.u64.MAX, packages: true }
+    let cfg: ScanCfg = ScanCfg { depth: 0xffff_ffffu64, hidden: true, no_ignore: true, one_fs: true, min: 1u64, max: std.u64.MAX, packages: true, share }
     let outs: Vec<ScanOut> = scan(cfg, [], move jobs, threads)
     let io_threads: u64 = if o.threads == 0u64 && spinning { 1u64 } else { threads }
     let gc: GroupCfg = GroupCfg { rf: 1u64, under: false, match_links: false, isolate: false, roots: o.paths.len(), threads: io_threads, open_files: PassOn.open_files() }
     let files: Vec<FileRec> = candidates(gc, outs.view_of(), o.paths.len() > 1u64)
     let warnings: std.bytes.Bytes = std.bytes.Bytes.new()
     let found: Found = find_cached(gc, outs.view_of(), files.view_of(), began, o.cache, mut warnings)
-    let p: Waste = add_up(outs.view_of(), files.view_of(), found)
-    for i in 0..outs.len() { warnings.push_bytes(outs[i].warnings.view_of()) }
-    let unread: u64 = print_some(warnings.view_of())
+    for i in 0..outs.len() {
+        warnings.push_bytes(outs[i].warnings.view_of())
+        for k in 0..outs[i].left.len() { left.push(Left { path: outs[i].left[k].path.clone(), why: outs[i].left[k].why }) }
+    }
+    .Ok(Looked { outs, files, found, left, warnings, threads: io_threads })
+}
+
+pub fn waste_main(args: Vec<std.bytes.Bytes>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, PassOn, Sys }
+{
+    let parsed: Result<WasteOptions, Fault> = try parse_waste(args, false)
+    let o: WasteOptions = match move parsed {
+        .Ok(v) => v,
+        .Err(Fault.Usage { msg }) => return stop(wants_json(args), "$msg; see bclones waste --help"),
+        .Err(Fault.Refused { msg }) => return stop(wants_json(args), msg),
+        .Err(_) => { try { std.sys.Stdio.write_out(WASTE_HELP)? } catch { _ => () }; return 0u8 },
+    }
+    if o.paths.len() == 0u64 { return stop(o.json, "no paths given; try: bclones waste .") }
+    let looked: Looked = match look(o, false) { .Ok(l) => l, .Err(msg) => return stop(o.json, msg) }
+    let p: Waste = add_up(looked.outs.view_of(), looked.files.view_of(), looked.found)
+    let unread: u64 = print_some(looked.warnings.view_of())
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
 
     if o.json {
@@ -206,7 +234,7 @@ pub fn waste_main(args: Vec<std.bytes.Bytes>) -> u8
         push_commas(mut out, p.files)
         out.push_str(if p.files == 1u64 { " copy.\n\n" } else { " copies.\n\n" })
         push_projects(mut out, p, o.top)
-        out.push_str("\nNothing was changed. To get space back, delete the node_modules folders of projects that\nyou don't use now, or install with pnpm, which keeps one copy of each file.\n")
+        out.push_str("\nNothing was changed. To get space back, delete the node_modules folders of projects that\nyou don't use now, or see what bclones save can do.\n")
     }
     say(out)
 }
