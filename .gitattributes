@@ -1,0 +1,6 @@
+# GitHub doesn't know Blood yet, and would call this a Python project because of its tests.
+*.blood linguist-detectable
+tools/** linguist-detectable=false
+*.sh linguist-detectable=false
+src/pass_on.c linguist-detectable=false
+.docker/Dockerfile linguist-detectable=false
