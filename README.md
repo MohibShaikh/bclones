@@ -2,6 +2,11 @@
 
 Your projects keep the same package files over and over. bclones finds them, frees the space, and can take it back. Written in [Blood](https://blood-lang.org).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/space-dark.svg">
+  <img src="docs/space-light.svg" alt="All node_modules folders on my laptop: now 38.0 GB, after save, up to 16.5 GB. Three copies of a Next.js project: before 2.6 GB, after save 1.5 GB, after undo 2.5 GB" width="700">
+</picture>
+
 ```
 $ bclones save --top 3 ~/projects
 Up to 21.6 GB can be freed: 1,096,860 package files are copies of others.
@@ -15,7 +20,7 @@ $ bclones save --apply ~/projects
 $ bclones undo
 ```
 
-That preview is from my laptop, with other names.
+The preview is from my laptop, with other names. The Next.js bars in the graph are a real save and undo.
 
 `save` is a preview until you add `--apply`. Then equal files in `node_modules` folders become hard links to one copy, as in pnpm. It compares every byte first, writes an undo log before it touches a file, waits until the copy that stays is on the disk, and never touches files outside `node_modules`. `bclones waste` counts all copies, also those that `save` leaves alone.
 
@@ -47,6 +52,15 @@ bclones group ~/Pictures | fclones remove --dry-run
 bclones compares files by BLAKE3 hashes and reads them anew each time. With `--cache` it trusts hashes from earlier runs, which is faster. Don't use that before you delete something.
 
 Agents get a [skill](skills/bclones/SKILL.md), short JSON answers and no prompts.
+
+## How fast
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
+  <img src="docs/speed-light.svg" alt="Many small files, in memory: bclones 411 ms, czkawka 642 ms, yadf 670 ms, fclones 798 ms. Many small files, from disk: bclones 1.6 s, yadf 1.7 s, fclones 1.7 s, czkawka 2.8 s. Many small files, scanned before: bclones --cache 161 ms, yadf, no cache 678 ms, fclones --cache 908 ms, czkawka, cache 1.1 s. Four files of 512 MB, in memory: fclones 233 ms, bclones 332 ms, yadf 539 ms, czkawka 575 ms. Four files of 512 MB, from disk: yadf 1.2 s, bclones 1.2 s, fclones 1.2 s, czkawka 2.9 s. Four files of 512 MB, scanned before: bclones --cache 3.4 ms, fclones --cache 55 ms, czkawka, cache 113 ms, yadf, no cache 222 ms" width="700">
+</picture>
+
+With `--cache`, a folder that was scanned before takes a fraction of the time. A first scan of many small files is about twice as fast as fclones when they are in memory. From disk, bclones, fclones and yadf are about equal. With large files in memory fclones is faster, because bclones uses BLAKE3, a stronger hash. [How it was measured](docs/numbers.md)
 
 ## Install
 

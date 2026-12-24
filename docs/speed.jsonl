@@ -1,0 +1,6 @@
+{"label": "Many small files, in memory", "ms": {"bclones": 410.8, "fclones": 797.5, "yadf": 669.5, "czkawka": 642.2}}
+{"label": "Many small files, from disk", "ms": {"bclones": 1561.2, "fclones": 1734.6, "yadf": 1662.9, "czkawka": 2801.7}}
+{"label": "Many small files, scanned before", "ms": {"bclones --cache": 160.8, "fclones --cache": 908.3, "czkawka, cache": 1128.3, "yadf, no cache": 677.6}}
+{"label": "Four files of 512 MB, in memory", "ms": {"bclones": 331.9, "fclones": 232.8, "yadf": 538.8, "czkawka": 575.2}}
+{"label": "Four files of 512 MB, from disk", "ms": {"bclones": 1234.8, "fclones": 1244.0, "yadf": 1220.2, "czkawka": 2926.1}}
+{"label": "Four files of 512 MB, scanned before", "ms": {"bclones --cache": 3.4, "fclones --cache": 55.3, "czkawka, cache": 113.1, "yadf, no cache": 221.6}}
