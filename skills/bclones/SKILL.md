@@ -1,6 +1,6 @@
 ---
 name: bclones
-description: Free disk space taken by duplicate node_modules files across projects and git worktrees, with undo, or list duplicate files. Use when the disk is full or nearly full, when the user asks what wastes space in their projects, or asks for duplicate files.
+description: Free disk space taken by duplicate node_modules files across projects and git worktrees, with undo, or list duplicate files and whole duplicate folders. Use when the disk is full or nearly full, when the user asks what wastes space in their projects, or asks for duplicate files or folders.
 ---
 
 # bclones
@@ -9,7 +9,7 @@ Preview. It changes nothing:
 
     bclones save --json --top 5 ~/projects
 
-Tell the user `freeable_bytes`, the top `projects`, and `left_alone` if there is any. Then ask. Only if they agree:
+Tell the user `freeable_bytes`, the top `projects`, and `left_alone` if there is any. `copies_that_stay` is what is there twice but can't be freed, and why. If there is a `hint`, you gave one project, and its parent folder would find more. Then ask. Only if they agree:
 
     bclones save --apply --json ~/projects
 
@@ -34,6 +34,12 @@ It worked if `complete` is true. If not:
 
 After a save, don't edit files in `node_modules` in place. Copy the file, edit the copy, and move it over the original.
 
-How much all copies take, also those that `save` leaves alone: `bclones waste --json PATH`.
+How much all copies take, also those that `save` leaves alone: `bclones waste --json PATH`. Before you suggest deleting a `node_modules`, look at two things there: `used_by_others` names projects that link into it and would break, and `shared_with_others_bytes` stays in use until the other project is gone too.
+
+Whole folders that are copies of each other:
+
+    bclones folders --json --top 5 PATH
+
+`freeable_bytes` of a group is what deleting all but its first folder frees. Equal doesn't mean unneeded. Check whether something uses a copy, show the user the paths, and delete only what they name.
 
 Duplicate files of any kind: `bclones group -f json -o /tmp/dupes.json PATH`. The report can be hundreds of megabytes, so read `.header.stats` first. Never delete files from a report without asking, and never use `--cache` for such a report.

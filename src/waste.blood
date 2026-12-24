@@ -1,7 +1,7 @@
 /// `bclones waste`: how much space equal files inside `node_modules` folders take. It only reads.
 namespace bclones
 
-pub const WASTE_HELP: str = "bclones waste: show how much space equal files in node_modules folders take\n\nusage: bclones waste [--json] [--top N] PATH...\n\n      --json       one JSON object, also for errors\n      --top N      number of projects to list (default 10)\n      --cache      remember hashes, and trust those from earlier runs\n  -t, --threads N  number of threads\n\nIt changes nothing. Of files with the same content, all but one count as waste. Hard\nlinks to one file count once. A file that also has a name outside these folders,\nsuch as in the store of pnpm, never counts, because deleting it frees nothing.\nOther file systems below PATH are skipped.\n\nexit status: 0 done, 2 nothing done. What couldn't be read is on standard error.\n"
+pub const WASTE_HELP: str = "bclones waste: show how much space equal files in node_modules folders take\n\nusage: bclones waste [--json] [--top N] PATH...\n\n      --json       one JSON object, also for errors\n      --top N      number of projects to list (default 10)\n      --cache      remember hashes, and trust those from earlier runs\n  -t, --threads N  number of threads\n\nIt changes nothing. Of files with the same content, all but one count as waste. Hard\nlinks to one file count once. A file that also has a name outside these folders,\nsuch as in the store of pnpm, never counts, because deleting it frees nothing.\nFiles that several projects share as hard links count for one of them, and deleting\nthat one alone doesn't free them. Other file systems below PATH are skipped.\n\nexit status: 0 done, 2 nothing done. What couldn't be read is on standard error.\n"
 
 /// `apply` is for `save` alone.
 pub struct WasteOptions { paths: Vec<std.bytes.Bytes> = [], apply: bool = false, json: bool = false, cache: bool = false, top: u64 = 10u64, threads: u64 = 0u64 }
@@ -54,7 +54,8 @@ priv fn stop(json: bool, msg: str) -> u8 needs { std.sys.Stdio, std.os.Libc } {
     fault(msg)
 }
 
-priv struct Project { path: std.bytes.Bytes, bytes: u64, files: u64 }
+/// `tied`: the part of `bytes` in files that other projects have as hard links.
+priv struct Project { path: std.bytes.Bytes, bytes: u64, files: u64, tied: u64 = 0u64 }
 
 priv struct Waste { bytes: u64, files: u64, projects: Vec<Project> }
 
@@ -68,10 +69,16 @@ pub fn project_len(path: [u8]) -> u64 {
     path.len
 }
 
+/// The project that a package file belongs to. What a build made belongs to the project around it.
+pub fn owner_of(path: [u8]) -> [u8] {
+    path[0u64..std.num.max(before_build(path[0u64..project_len(path)]), 1u64)]
+}
+
 priv fn add_up(outs: [ScanOut], files: [FileRec], f: Found) -> Waste {
     let p: Waste = Waste { bytes: 0u64, files: 0u64, projects: [] }
     let index: Map<Vec<u8>, u64> = Map.new()
     let path: std.bytes.Bytes = std.bytes.Bytes.new()
+    let other: std.bytes.Bytes = std.bytes.Bytes.new()
     for g in f.groups {
         // The one that doesn't count. Better one with a name elsewhere, such as in the store of
         // pnpm, because its space would stay in use.
@@ -86,7 +93,7 @@ priv fn add_up(outs: [ScanOut], files: [FileRec], f: Found) -> Waste {
             p.bytes += r.blocks * 512u64
             p.files += 1u64
             path_into(outs, r, mut path)
-            let name: [u8] = path.view_range(0u64, std.num.max(project_len(path.view_of()), 1u64))
+            let name: [u8] = owner_of(path.view_of())
             let at: u64 = match index.lookup(name.to_vec()) { .Some(k) => k, .None => {
                 p.projects.push(Project { path: copy_bytes(name), bytes: 0u64, files: 0u64 })
                 index.insert(name.to_vec(), p.projects.len() - 1u64)
@@ -94,6 +101,10 @@ priv fn add_up(outs: [ScanOut], files: [FileRec], f: Found) -> Waste {
             } }
             p.projects[at].bytes += r.blocks * 512u64
             p.projects[at].files += 1u64
+            for k in (n.first + 1u64)..(n.first + n.count) {
+                path_into(outs, files[k], mut other)
+                if !std.bytes.eq(owner_of(other.view_of()), name) { p.projects[at].tied += r.blocks * 512u64; break }
+            }
         }
     }
     p.projects.sort_by(|a: Project, b: Project| -> Ordering { u64_cmp(b.bytes, a.bytes) })
@@ -117,6 +128,7 @@ priv fn push_projects(mut out: std.bytes.Bytes, p: Waste, top: u64) {
         for _ in h.len()..11u64 { out.push_byte(' ') }
         out.push_str("$h  ")
         push_escaped(mut out, p.projects[i].path.view_of())
+        if p.projects[i].tied > 0u64 { out.push_str("  (${human(p.projects[i].tied)} shared with another project)") }
         out.push_byte('\n')
     }
     if n < p.projects.len() {
@@ -134,7 +146,7 @@ priv fn push_json_projects(mut out: std.bytes.Bytes, p: Waste, top: u64) {
         if i > 0u64 { out.push_byte(',') }
         out.push_str("{\"path\":")
         push_json_str(mut out, p.projects[i].path.view_of())
-        out.push_str(",\"bytes\":${p.projects[i].bytes},\"files\":${p.projects[i].files}}")
+        out.push_str(",\"bytes\":${p.projects[i].bytes},\"files\":${p.projects[i].files}${if p.projects[i].tied > 0u64 { ",\"shared_with_others_bytes\":${p.projects[i].tied}" } else { "" }}}")
     }
     out.push_str("],\"project_count\":${p.projects.len()}")
 }
@@ -158,7 +170,69 @@ priv fn print_some(w: [u8]) -> u64 needs { std.os.Libc } {
 }
 
 /// What a search of `node_modules` folders found.
-pub struct Looked { outs: Vec<ScanOut>, files: Vec<FileRec>, found: Found, left: Vec<Left>, warnings: std.bytes.Bytes, threads: u64 }
+pub struct Looked { outs: Vec<ScanOut>, files: Vec<FileRec>, found: Found, left: Vec<Left>, warnings: std.bytes.Bytes, threads: u64, uses: Vec<Use>, single: bool }
+
+/// Whether `p` is a project itself, and not a folder of projects.
+priv fn is_project(p: [u8]) -> bool needs { std.os.Libc } {
+    if project_len(p) < p.len { return true }
+    let stx: std.os.StatxBuf = std.os.zero_statx()
+    let f: std.bytes.Bytes = copy_bytes(p)
+    f.push_str("/package.json")
+    try { lstat(f.view_of(), mut stx)?; true } catch { std.os.Errno { .. } => false }
+}
+
+priv const HINT: str = "This is one project. To compare it with others, give the folder that holds them."
+
+priv fn push_hint(mut out: std.bytes.Bytes, single: bool) { if single { out.push_str("\n$HINT\n") } }
+
+priv fn push_json_hint(mut out: std.bytes.Bytes, single: bool) { if single { out.push_str(",\"hint\":\"$HINT\"") } }
+
+/// Every pair of `uses` once, in order, if the packages that are linked to are there.
+priv fn settle_uses(move all: Vec<Use>) -> Vec<Use> needs { std.os.Libc } {
+    all.sort_by(|a: Use, b: Use| -> Ordering { let c: Ordering = byte_cmp(a.of.view_of(), b.of.view_of()); if c is .Equal { byte_cmp(a.by.view_of(), b.by.view_of()) } else { c } })
+    let kept: Vec<Use> = []
+    let stx: std.os.StatxBuf = std.os.zero_statx()
+    for u in move all {
+        if kept.len() > 0u64 {
+            let l: u64 = kept.len() - 1u64
+            if std.bytes.eq(kept[l].of.view_of(), u.of.view_of()) && std.bytes.eq(kept[l].by.view_of(), u.by.view_of()) { continue }
+        }
+        let there: bool = try { lstat(u.of.view_of(), mut stx)?; true } catch { std.os.Errno { .. } => false }
+        if there { kept.push(move u) }
+    }
+    kept
+}
+
+priv fn push_uses(mut out: std.bytes.Bytes, uses: Vec<Use>, top: u64) {
+    if uses.len() == 0u64 { return }
+    out.push_str("\nOther projects link into these, and break if you delete them:\n")
+    let shown: u64 = 0u64
+    for i in 0..uses.len() {
+        if shown == top { out.push_str("  and ${uses.len() - i} more links\n"); break }
+        shown += 1u64
+        if i == 0u64 || !std.bytes.eq(uses[i].of.view_of(), uses[i - 1u64].of.view_of()) {
+            out.push_str("  ")
+            push_escaped(mut out, uses[i].of.view_of())
+            out.push_byte('\n')
+        }
+        out.push_str("    used by ")
+        push_escaped(mut out, uses[i].by.view_of())
+        out.push_byte('\n')
+    }
+}
+
+priv fn push_json_uses(mut out: std.bytes.Bytes, uses: Vec<Use>, top: u64) {
+    out.push_str(",\"used_by_others\":[")
+    for i in 0..std.num.min(top, uses.len()) {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"path\":")
+        push_json_str(mut out, uses[i].of.view_of())
+        out.push_str(",\"by\":")
+        push_json_str(mut out, uses[i].by.view_of())
+        out.push_byte('}')
+    }
+    out.push_str("],\"used_by_others_count\":${uses.len()}")
+}
 
 /// The search that `waste` and `save` have in common. `share` leaves out what `save` can't touch.
 pub fn look(o: WasteOptions, share: bool) -> Result<Looked, str>
@@ -169,6 +243,7 @@ pub fn look(o: WasteOptions, share: bool) -> Result<Looked, str>
     let jobs: Vec<Job> = []
     let spinning: bool = false
     let left: Vec<Left> = []
+    let single: bool = false
     for i in 0..o.paths.len() {
         let raw: [u8] = o.paths[i].view_of()
         let stx: std.os.StatxBuf = std.os.zero_statx()
@@ -189,23 +264,27 @@ pub fn look(o: WasteOptions, share: bool) -> Result<Looked, str>
             // The project may start above the folder that was named.
             let why: u8 = if share { why_above(p.view_range(0u64, project_len(p.view_of()))) } else { FREE }
             if share && inside && in_cache(p.view_range(project_len(p.view_of()), n)) { why = CACHE }
+            if share && why == FREE && before_build(p.view_range(0u64, project_len(p.view_of()))) < project_len(p.view_of()) { why = BUILT }
+            if o.paths.len() == 1u64 { single = is_project(p.view_of()) }
             if inside && why != FREE { left.push(Left { path: p, why }); continue }
             jobs.push(Job { path: p, base: n, depth: 0u32, root: i.to_u32(), dev: stx_dev(stx), pkg: if inside { INSIDE } else { OUTSIDE }, why, mount })
         } catch { std.os.Errno { code } => warn(mut w, "can't read the folder", raw, code) }
         if w.len() > 0u64 { return .Err((try { std.bytes.to_str(w.view_range(9u64, w.len() - 1u64))? } catch { _ => "can't read a folder" })) }
     }
-    let cfg: ScanCfg = ScanCfg { depth: 0xffff_ffffu64, hidden: true, no_ignore: true, one_fs: true, min: 1u64, max: std.u64.MAX, packages: true, share }
+    let cfg: ScanCfg = ScanCfg { depth: 0xffff_ffffu64, hidden: true, no_ignore: true, one_fs: true, min: 1u64, max: std.u64.MAX, packages: true, share, links: !share }
     let outs: Vec<ScanOut> = scan(cfg, [], move jobs, threads)
     let io_threads: u64 = if o.threads == 0u64 && spinning { 1u64 } else { threads }
     let gc: GroupCfg = GroupCfg { rf: 1u64, under: false, match_links: false, isolate: false, roots: o.paths.len(), threads: io_threads, open_files: PassOn.open_files() }
     let files: Vec<FileRec> = candidates(gc, outs.view_of(), o.paths.len() > 1u64)
     let warnings: std.bytes.Bytes = std.bytes.Bytes.new()
     let found: Found = find_cached(gc, outs.view_of(), files.view_of(), began, o.cache, mut warnings)
+    let uses: Vec<Use> = []
     for i in 0..outs.len() {
+        for k in 0..outs[i].uses.len() { uses.push(Use { by: outs[i].uses[k].by.clone(), of: outs[i].uses[k].of.clone() }) }
         warnings.push_bytes(outs[i].warnings.view_of())
         for k in 0..outs[i].left.len() { left.push(Left { path: outs[i].left[k].path.clone(), why: outs[i].left[k].why }) }
     }
-    .Ok(Looked { outs, files, found, left, warnings, threads: io_threads })
+    .Ok(Looked { outs, files, found, left, warnings, threads: io_threads, uses: settle_uses(move uses), single })
 }
 
 pub fn waste_main(args: Vec<std.bytes.Bytes>) -> u8
@@ -227,13 +306,17 @@ pub fn waste_main(args: Vec<std.bytes.Bytes>) -> u8
     if o.json {
         out.push_str("{\"wasted_bytes\":${p.bytes},\"files\":${p.files},")
         push_json_projects(mut out, p, o.top)
+        push_json_uses(mut out, looked.uses, o.top)
+        push_json_hint(mut out, looked.single)
         out.push_str(",\"unread\":$unread}\n")
-    } else if p.files == 0u64 { out.push_str("No package files with the same content.\n") }
+    } else if p.files == 0u64 { out.push_str("No package files with the same content.\n"); push_hint(mut out, looked.single) }
     else {
         out.push_str("${human(p.bytes)} is taken by package files that you have more than once: ")
         push_commas(mut out, p.files)
         out.push_str(if p.files == 1u64 { " copy.\n\n" } else { " copies.\n\n" })
         push_projects(mut out, p, o.top)
+        push_uses(mut out, looked.uses, o.top)
+        push_hint(mut out, looked.single)
         out.push_str("\nNothing was changed. To get space back, delete the node_modules folders of projects that\nyou don't use now, or see what bclones save can do.\n")
     }
     say(out)

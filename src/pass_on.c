@@ -150,3 +150,10 @@ int32_t bclones_has_start(const char *path, size_t len, const char *start, size_
     if (d) closedir(d);
     return found;
 }
+
+// Reads the symbolic link `name`, which ends in a zero byte, in folder `dir`. Answers the length
+// of the target, or -1.
+int64_t bclones_read_link(int32_t dir, const char *name, size_t len, char *to, size_t room) {
+    (void)len;
+    return readlinkat(dir, name, to, room);
+}

@@ -22,9 +22,9 @@ $ bclones undo
 
 The preview is from my laptop, with other names. The Next.js bars in the graph are a real save and undo.
 
-`save` is a preview until you add `--apply`. Then equal files in `node_modules` folders become hard links to one copy, as in pnpm. It compares every byte first, writes an undo log before it touches a file, waits until the copy that stays is on the disk, and never touches files outside `node_modules`. `bclones waste` counts all copies, also those that `save` leaves alone.
+`save` is a preview until you add `--apply`. Then equal files in `node_modules` folders become hard links to one copy, as in pnpm. It compares every byte first, writes an undo log before it touches a file, waits until the copy that stays is on the disk, and never touches files outside `node_modules`. `bclones waste` counts all copies, also those that `save` leaves alone, and warns when other projects link into a `node_modules` folder that you might delete.
 
-**Already on [fclones](https://github.com/pkolaczk/fclones)?** bclones works next to it. `bclones group` takes its options and writes its reports, so `alias fclones=bclones` keeps working, and bclones hands over what it doesn't do itself. New here are `waste`, `save` with its rules for `node_modules`, and `undo`. For removing, moving or linking other duplicates, you still need fclones. [How they fit together](docs/fclones.md)
+**Already on [fclones](https://github.com/pkolaczk/fclones)?** bclones works next to it. `bclones group` takes its options and writes its reports, so `alias fclones=bclones` keeps working, and bclones hands over what it doesn't do itself. New here are `folders`, `waste`, `save` with its rules for `node_modules`, and `undo`. For removing, moving or linking other duplicates, you still need fclones. [How they fit together](docs/fclones.md)
 
 ## Know this before `--apply`
 
@@ -33,9 +33,25 @@ The preview is from my laptop, with other names. The Next.js bars in the graph a
 - **A shared file has one modification time and one set of permissions.** So some files get another date, which build caches and backups may notice, and a `chmod` reaches all projects.
 - **Stop dev servers and installs first.** A program that has a file open goes on with the old one, and what it writes there is lost.
 - **`undo` needs the freed space again.** It takes back the last save, and then the one before. Files that an install replaced meanwhile stay as they are.
-- **`save` leaves some things alone:** projects that patch their packages, repositories with `node_modules` in git, the stores and caches of package managers, tool caches, and files whose owner, permissions or labels differ. It lists the first two. It also stops on overlay file systems, as in container images, where sharing costs space.
+- **`save` leaves some things alone:** projects that patch their packages, repositories with `node_modules` in git, the stores and caches of package managers, tool caches, build outputs such as `.next`, and files whose owner, permissions or labels differ. It lists the patched projects, those in git and the build outputs, and says how much more is there twice but has to stay. It also stops on overlay file systems, as in container images, where sharing costs space.
 
 If you don't need a project now, deleting its `node_modules` frees more.
+
+## Whole folders
+
+```sh
+bclones folders ~/projects
+```
+
+This lists folders that are complete copies: a project you cloned twice, an old backup, the same assets in ten worktrees. Every name, every byte and every symbolic link below them has to match. Dates and permissions don't count.
+
+```
+    18.0 MB  2 equal folders with 83 files each
+             /home/me/projects/LibAFL/fuzzers/full_system
+             /home/me/projects/LibAFL-old/fuzzers/full_system
+```
+
+The size is what you get back if you delete all but the first folder of a group. Files with a hard link elsewhere don't count, because deleting them frees nothing. bclones only lists the folders. Whether something still needs a copy is for you to check.
 
 ## Duplicates of any kind
 
@@ -67,9 +83,9 @@ With `--cache`, a folder that was scanned before takes a fraction of the time. A
 Linux on x86-64 only, with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35) and a CPU from Intel Haswell or AMD Zen on. Not for macOS, ARM or Alpine.
 
 ```sh
-f=bclones-0.2.0-linux-x86_64
-curl -LO https://github.com/MohibShaikh/bclones/releases/download/v0.2.0/$f.tar.gz
-curl -LO https://github.com/MohibShaikh/bclones/releases/download/v0.2.0/$f.tar.gz.sha256
+f=bclones-0.3.0-linux-x86_64
+curl -LO https://github.com/MohibShaikh/bclones/releases/download/v0.3.0/$f.tar.gz
+curl -LO https://github.com/MohibShaikh/bclones/releases/download/v0.3.0/$f.tar.gz.sha256
 sha256sum -c $f.tar.gz.sha256 && tar xzf $f.tar.gz
 install -D $f/bclones ~/.local/bin/bclones
 ```
@@ -80,7 +96,7 @@ For Claude Code, if you use it: `mkdir -p ~/.claude/skills && cp -r $f/skills/bc
 
 `./build.sh` needs Blood 0.0.22, clang 16 or newer and lld. `./dev.sh ./build.sh` does it in a Docker container instead.
 
-`tools/test.sh path/to/fclones` compares bclones with fclones 0.35.0 on thousands of random ignore files, and on hundreds of random folders with random options and git settings. It also checks that `group` and `waste` write nothing, and tries to make `save` and `undo` lose something: it kills them at every step, cuts the power of a virtual computer, damages their logs, fills the disk, and changes files at the worst moment. It needs python3, cc, git, strace and docker.
+`tools/test.sh path/to/fclones` compares bclones with fclones 0.35.0 on thousands of random ignore files, and on hundreds of random folders with random options and git settings. It also checks that `group`, `folders` and `waste` write nothing, deletes the copies that `folders` finds in random folders and looks at what is left, and tries to make `save` and `undo` lose something: it kills them at every step, cuts the power of a virtual computer, damages their logs, fills the disk, and changes files at the worst moment. It needs python3, cc, git, strace and docker.
 
 Blood is pre-alpha, so start with one folder. If a report looks wrong, please open an issue.
 

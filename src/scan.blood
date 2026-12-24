@@ -34,7 +34,36 @@ pub struct ScanOut {
     seen: u64,
     /// `node_modules` folders that `save` leaves alone, and why.
     left: Vec<Left> = [],
+    /// With `ScanCfg.links`: projects that link into the packages of others.
+    uses: Vec<Use> = [],
+    /// With `ScanCfg.tree`: every folder, by the same index as `dirs`, and every symbolic link.
+    tree: Vec<Folder> = [],
+    links: Vec<Link> = [],
 }
+
+/// `by` has a symbolic link into the packages of `of`.
+pub struct Use { by: std.bytes.Bytes, of: std.bytes.Bytes }
+
+@derive(Copy)
+pub struct Folder {
+    /// The folder it is in, as `place` makes it, or `NO_FOLDER`.
+    up: u64,
+    depth: u32,
+    root: u32,
+    dev: u64,
+    ino: u64,
+    /// Something in it couldn't be read or compared.
+    bad: bool,
+}
+
+/// A symbolic link in folder `dir`. Name and target are in `names`.
+@derive(Copy)
+pub struct Link { dir: u32, name: Span, to: Span }
+
+pub const NO_FOLDER: u64 = 0xffff_ffff_ffff_ffffu64
+
+/// Folder `dir` of worker `worker`, in one number.
+pub fn place(worker: u64, dir: u64) -> u64 { (worker << 40u64) | dir }
 
 pub struct Left { path: std.bytes.Bytes, why: u8 }
 
@@ -57,12 +86,14 @@ pub struct Job {
     why: u8 = FREE,
     /// Number of the mount, for searches of packages. A folder can be mounted a second time.
     mount: u64 = 0u64,
+    up: u64 = NO_FOLDER,
 }
 
 pub const FREE: u8 = 0u8
 pub const PATCHED: u8 = 1u8
 pub const TRACKED: u8 = 2u8
 pub const CACHE: u8 = 3u8
+pub const BUILT: u8 = 4u8
 
 /// With `ScanCfg.packages`: where a folder is, seen from `node_modules`.
 pub const OUTSIDE: u8 = 0u8
@@ -80,6 +111,10 @@ pub struct ScanCfg {
     packages: bool = false,
     /// Of those, only files that nobody edits: for `save`.
     share: bool = false,
+    /// Note symbolic links from one project into the packages of another.
+    links: bool = false,
+    /// Note every folder and symbolic link, to compare whole folders.
+    tree: bool = false,
 }
 
 pub fn warn(mut out: std.bytes.Bytes, what: str, path: [u8], code: i32) {
@@ -118,6 +153,64 @@ pub fn in_cache(path: [u8]) -> bool {
         at = e + 1u64
     }
     false
+}
+
+/// Whether a folder of this name holds what a build made. Builds can copy packages there.
+pub fn build_output(name: [u8]) -> bool {
+    if name.len < 5u64 || name[0u64] != '.' { return false }
+    std.bytes.eq(name, b".next") || std.bytes.eq(name, b".nuxt") || std.bytes.eq(name, b".output") || std.bytes.eq(name, b".svelte-kit") || std.bytes.eq(name, b".vercel") || std.bytes.eq(name, b".netlify") || std.bytes.eq(name, b".open-next") || std.bytes.eq(name, b".serverless") || std.bytes.eq(name, b".aws-sam")
+}
+
+/// Length of the part of `path` before its first build output, or all of it.
+pub fn before_build(path: [u8]) -> u64 {
+    let at: u64 = 0u64
+    while at < path.len {
+        let e: u64 = std.num.min(std.bytes.find_byte(path, at, path.len, '/'), path.len)
+        if build_output(path[at..e]) { return if at > 0u64 { at - 1u64 } else { 0u64 } }
+        at = e + 1u64
+    }
+    path.len
+}
+
+/// Where a link in folder `dir` points, as text: `..` takes back a name.
+pub fn link_target(dir: [u8], to: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for part in 0..2u64 {
+        if part == 0u64 && to.len > 0u64 && to[0u64] == '/' { continue }
+        let p: [u8] = if part == 0u64 { dir } else { to }
+        let at: u64 = 0u64
+        while at < p.len {
+            let e: u64 = std.num.min(std.bytes.find_byte(p, at, p.len, '/'), p.len)
+            let name: [u8] = p[at..e]
+            at = e + 1u64
+            if name.len == 0u64 || std.bytes.eq(name, b".") { continue }
+            if std.bytes.eq(name, b"..") {
+                let n: u64 = out.len()
+                while n > 0u64 && out.byte(n - 1u64) != '/' { n -= 1u64 }
+                out.truncate(if n > 0u64 { n - 1u64 } else { 0u64 })
+                continue
+            }
+            out.push_byte('/')
+            out.push_bytes(name)
+        }
+    }
+    out
+}
+
+/// Notes a link in folder `dir` if it leads into the packages of a project that `dir` isn't in.
+priv fn note_use(mut out: ScanOut, dir: [u8], to: [u8]) {
+    let t: std.bytes.Bytes = link_target(dir, to)
+    let n: u64 = project_len(t.view_of())
+    if n == t.len() || n == 0u64 { return }
+    let of: [u8] = t.view_range(0u64, before_build(t.view_range(0u64, n)))
+    let by: [u8] = dir[0u64..before_build(dir[0u64..project_len(dir)])]
+    // The packages of a workspace link to those of the folder above them, and go with it.
+    if std.bytes.starts_with(by, of) && (by.len == of.len || by[of.len] == '/') { return }
+    if out.uses.len() > 0u64 {
+        let last: u64 = out.uses.len() - 1u64
+        if std.bytes.eq(out.uses[last].by.view_of(), by) && std.bytes.eq(out.uses[last].of.view_of(), of) { return }
+    }
+    out.uses.push(Use { by: copy_bytes(by), of: copy_bytes(of) })
 }
 
 /// Whether the last part of `path` is `node_modules`.
@@ -257,6 +350,7 @@ priv struct Scratch {
     stx: std.os.StatxBuf,
     path: std.bytes.Bytes,
     states: States,
+    link: Vec<u8>,
 }
 
 priv const NO_FILE: i32 = -1i32
@@ -276,14 +370,24 @@ priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut 
     needs { std.os.Libc, walk.DarwinBulkSys, Sys }
 {
     let made: u64 = 0u64
+    let dir_id: u32 = std.u32.MAX
+    if cfg.tree {
+        dir_id = out.dirs.len().to_u32()
+        out.dirs.push(Span { off: out.dir_bytes.len(), len: job.path.len() })
+        out.dir_bytes.push_bytes(job.path.view_of())
+        // Bad until everything in it was seen.
+        out.tree.push(Folder { up: job.up, depth: job.depth, root: job.root, dev: 0u64, ino: 0u64, bad: true })
+    }
+    let bad_here: bool = false
     let code: i32 = try {
         let dir: std.os.DirFd = std.os.DirFd.open_dir_bytes(job.path.view_of())?
         defer std.os.DirFd.close_quiet(move dir)
         if cfg.one_fs {
             dir.borrow_dir().statx_self(std.os.STATX_LITE | MOUNT_MASK, mut sc.stx)?
-            if stx_dev(sc.stx) != job.dev || (cfg.packages && sc.stx.spare[0u64] != job.mount) { return 0u64 }
+            if stx_dev(sc.stx) != job.dev || ((cfg.packages || cfg.tree) && sc.stx.spare[0u64] != job.mount) { return 0u64 }
+            if cfg.tree { out.tree[dir_id.to_u64()].dev = job.dev; out.tree[dir_id.to_u64()].ino = sc.stx.ino }
         }
-        let lc: walk.RawListConfig = walk.RawListConfig { scan_ignore_dots: !cfg.no_ignore, sort_entries: false, files_and_dirs_only: true, drop_hidden: !cfg.hidden, nul_terminate: true }
+        let lc: walk.RawListConfig = walk.RawListConfig { scan_ignore_dots: !cfg.no_ignore, sort_entries: false, files_and_dirs_only: !cfg.links && !cfg.tree, drop_hidden: !cfg.hidden, nul_terminate: true }
         let dots: walk.DirMeta = walk.list_dir_raw(dir, lc, |_n: [u8]| -> bool { true }, mut sc.dent, mut sc.names, mut sc.items)?
         let full: u64 = job.path.len()
         if !cfg.no_ignore && (dots.has_gitignore || dots.has_fdignore) {
@@ -306,6 +410,8 @@ priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut 
             }
         }
         if cfg.share && job.pkg == OUTSIDE {
+            // A build can write over the files that it left there before.
+            if job.why == FREE && build_output(job.path.view_of()[split_leaf(job.path.view_of()).0..full]) { job.why = BUILT }
             for i in 0..sc.items.len() {
                 let n: walk.RawDirItem = sc.items[i]
                 let name: [u8] = sc.names.view_range(n.off.to_u64(), n.off.to_u64() + n.len.to_u64())
@@ -313,7 +419,6 @@ priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut 
                 if std.bytes.eq(name, b".git") && tracks_packages(job.path.view_of()) { job.why = TRACKED }
             }
         }
-        let dir_id: u32 = std.u32.MAX
         out.seen += sc.items.len()
         for i in 0..sc.items.len() {
             let it: walk.RawDirItem = sc.items[i]
@@ -321,6 +426,18 @@ priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut 
             let e: u64 = a + it.len.to_u64()
             let is_dir: bool = it.kind is std.sys.FileKind.Dir
             let pkg: u8 = job.pkg
+            if (cfg.links || cfg.tree) && (it.kind is std.sys.FileKind.Symlink) {
+                if cfg.links && job.pkg == OUTSIDE && !std.bytes.eq(sc.names.view_range(a, e), b"node_modules") { continue }
+                let n: i64 = Sys.read_link(dir.raw_fd(), sc.names.view_range(a, e + 1u64), mut sc.link.slice_mut(0u64, 4096u64))
+                if n <= 0i64 || n >= 4096i64 { bad_here = true; continue }
+                let to: [u8] = sc.link.view_of()[0u64..n.to_u64()]
+                if cfg.links { note_use(mut out, job.path.view_of(), to); continue }
+                let at: u64 = out.names.len()
+                out.names.push_bytes(sc.names.view_range(a, e))
+                out.names.push_bytes(to)
+                out.links.push(Link { dir: dir_id, name: Span { off: at, len: e - a }, to: Span { off: at + e - a, len: to.len } })
+                continue
+            }
             if cfg.packages {
                 let name: [u8] = sc.names.view_range(a, e)
                 if job.pkg == OUTSIDE {
@@ -350,7 +467,7 @@ priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut 
                 if job.depth.to_u64() + 1u64 > cfg.depth { continue }
                 let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(full + e - a + 2u64)
                 join_into(mut p, job.path.view_of(), sc.names.view_range(a, e))
-                stack.push_back(Job { path: p, base: job.base, depth: job.depth + 1u32, root: job.root, dev: job.dev, ignores: job.ignores.clone(), pkg, why: job.why, mount: job.mount })
+                stack.push_back(Job { path: p, base: job.base, depth: job.depth + 1u32, root: job.root, dev: job.dev, ignores: job.ignores.clone(), pkg, why: job.why, mount: job.mount, up: if cfg.tree { place(worker.to_u64(), dir_id.to_u64()) } else { NO_FOLDER } })
                 made += 1u64
                 continue
             }
@@ -359,8 +476,11 @@ priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut 
             if bad != 0i32 {
                 join_into(mut sc.path, job.path.view_of(), sc.names.view_range(a, e))
                 warn(mut out.warnings, "can't read", sc.path.view_of(), bad)
+                bad_here = true
                 continue
             }
+            // Sockets, pipes and devices can't be compared.
+            if cfg.tree && (sc.stx.mode & 0xF000u16) != 0x8000u16 { bad_here = true }
             if (sc.stx.mode & 0xF000u16) != 0x8000u16 || sc.stx.size < cfg.min || sc.stx.size > cfg.max { continue }
             if dir_id == std.u32.MAX {
                 dir_id = out.dirs.len().to_u32()
@@ -371,6 +491,7 @@ priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut 
             out.names.push_bytes(sc.names.view_range(a, e))
             out.files.push(FileRec { size: sc.stx.size, dev: stx_dev(sc.stx), ino: sc.stx.ino, name_off: off, name_len: it.len, dir: dir_id, worker, root: job.root, mtime: stx_mtime(sc.stx), ctime: stx_ctime(sc.stx), nlink: sc.stx.nlink, blocks: sc.stx.blocks, uid: sc.stx.uid, gid: sc.stx.gid, mode: sc.stx.mode })
         }
+        if cfg.tree { out.tree[dir_id.to_u64()].bad = bad_here }
         0i32
     } catch { std.os.Errno { code } => code }
     if code != 0i32 { warn(mut out.warnings, "can't read", job.path.view_of(), code) }
@@ -381,7 +502,7 @@ priv fn scan_worker(cfg: ScanCfg, names: Vec<str>, worker: u32, ch: std.sync.Cha
     needs { std.os.Libc, walk.DarwinBulkSys, Sys }
 {
     let out: ScanOut = ScanOut.new()
-    let sc: Scratch = Scratch { dent: std.bytes.Bytes.new(), names: std.bytes.Bytes.new(), items: [], stx: std.os.zero_statx(), path: std.bytes.Bytes.new(), states: States.new() }
+    let sc: Scratch = Scratch { dent: std.bytes.Bytes.new(), names: std.bytes.Bytes.new(), items: [], stx: std.os.zero_statx(), path: std.bytes.Bytes.new(), states: States.new(), link: Vec.filled<u8>(4096u64, 0u8) }
     let stack: std.VecDeque<Job> = std.VecDeque.new()
     loop {
         let next: Option<Job> = stack.pop_back()

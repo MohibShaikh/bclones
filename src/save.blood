@@ -19,12 +19,13 @@ pub shareable extern service Sys {
     fn sync(fd: i32) -> i32 = "bclones_sync";
     fn sync_disk(path: [u8]) -> i32 = "bclones_sync_disk";
     fn on_overlay(path: [u8]) -> i32 = "bclones_on_overlay";
+    fn read_link(dir: i32, name: [u8], mut to: [u8]) -> i64 = "bclones_read_link";
     fn has_start(path: [u8], start: [u8]) -> i32 = "bclones_has_start";
     fn catch_stop() = "bclones_catch_stop";
     fn stopping() -> i32 = "bclones_stopping";
 }
 
-pub const SAVE_HELP: str = "bclones save: free disk space taken by equal files in node_modules folders\n\nusage: bclones save [--apply] [--json] [--top N] PATH...\n\n      --apply      do it. Without this, save only says what it could free\n      --json       one JSON object, also for errors\n      --top N      number of projects to list (default 10)\n      --cache      remember hashes. Bytes are compared before a change anyway\n  -t, --threads N  number of threads\n\nEqual package files become hard links to one copy, after every byte is compared.\n\nLeft alone:\n  files with another owner, other permissions or other attributes\n  files that also have a name outside PATH, such as those in the store of pnpm or bun\n  projects that patch packages, and repositories that keep node_modules files in git\n  tool caches, and folders on another file system\n\nKnow this:\n  An edit made in place to a shared file shows up in every project that shares it.\n  That includes install scripts that rewrite files, and anything in a container that\n  can write to a mounted project. Don't share projects that shouldn't trust each other.\n  A shared file has one modification time and one set of permissions, so some files\n  get another date, and a chmod reaches all of them.\n  A program that has a file open while save replaces it goes on with the old one.\n\nCtrl-C stops it between two files. bclones undo takes back what was done.\n\nexit status: 0 done, 1 done in part or the answer was lost, 2 nothing done\n"
+pub const SAVE_HELP: str = "bclones save: free disk space taken by equal files in node_modules folders\n\nusage: bclones save [--apply] [--json] [--top N] PATH...\n\n      --apply      do it. Without this, save only says what it could free\n      --json       one JSON object, also for errors\n      --top N      number of projects to list (default 10)\n      --cache      remember hashes. Bytes are compared before a change anyway\n  -t, --threads N  number of threads\n\nEqual package files become hard links to one copy, after every byte is compared.\n\nLeft alone:\n  files with another owner, other permissions or other attributes\n  files that also have a name outside PATH, such as those in the store of pnpm or bun\n  projects that patch packages, and repositories that keep node_modules files in git\n  tool caches, build outputs such as .next, and folders on another file system\n\nKnow this:\n  An edit made in place to a shared file shows up in every project that shares it.\n  That includes install scripts that rewrite files, and anything in a container that\n  can write to a mounted project. Don't share projects that shouldn't trust each other.\n  A shared file has one modification time and one set of permissions, so some files\n  get another date, and a chmod reaches all of them.\n  A program that has a file open while save replaces it goes on with the old one.\n\nCtrl-C stops it between two files. bclones undo takes back what was done.\n\nexit status: 0 done, 1 done in part or the answer was lost, 2 nothing done\n"
 
 pub const UNDO_HELP: str = "bclones undo: give the files of the last save their own copies again\n\nusage: bclones undo [--json] [--forget]\n\n      --json     one JSON object, also for errors\n      --forget   put the log of the last save away, and leave its files shared\n\nRun it again to undo the save before that. It needs the freed space to be free.\n\nexit status: 0 all back, 1 not all or the answer was lost, 2 nothing done\n"
 
@@ -32,19 +33,22 @@ pub const UNDO_HELP: str = "bclones undo: give the files of the last save their 
 @derive(Copy)
 priv struct Act { keep: u64, dup: u64 }
 
-priv struct Plan { acts: Vec<Act>, sum: Waste }
+/// `held` and `differ` are bytes of further copies that stay: because the other copy has a name
+/// outside the folders, or another owner, other permissions or another disk.
+priv struct Plan { acts: Vec<Act>, sum: Waste, held: u64, differ: u64 }
 
 priv fn same_owner(s: std.os.StatxBuf, f: FileRec) -> bool { s.uid == f.uid && s.gid == f.gid && (s.mode & 0xFFFu16) == (f.mode & 0xFFFu16) }
 
 priv fn alike(a: FileRec, b: FileRec) -> bool { a.dev == b.dev && a.uid == b.uid && a.gid == b.gid && a.mode == b.mode }
 
 priv fn plan(outs: [ScanOut], files: [FileRec], f: Found) -> Plan {
-    let p: Plan = Plan { acts: [], sum: Waste { bytes: 0u64, files: 0u64, projects: [] } }
+    let p: Plan = Plan { acts: [], sum: Waste { bytes: 0u64, files: 0u64, projects: [] }, held: 0u64, differ: 0u64 }
     let index: Map<Vec<u8>, u64> = Map.new()
     let path: std.bytes.Bytes = std.bytes.Bytes.new()
     for g in f.groups {
         let end: u64 = g.first + g.count
         let taken: Vec<bool> = Vec.filled<bool>(g.count, false)
+        let before: u64 = p.sum.bytes
         for a in g.first..end {
             let fa: FileRec = files[f.nodes[a].first]
             // A file with a name elsewhere may be part of a package store. Sharing it would let
@@ -70,7 +74,7 @@ priv fn plan(outs: [ScanOut], files: [FileRec], f: Found) -> Plan {
                 p.sum.bytes += fb.blocks * 512u64
                 p.sum.files += nb.count
                 path_into(outs, fb, mut path)
-                let name: [u8] = path.view_range(0u64, std.num.max(project_len(path.view_of()), 1u64))
+                let name: [u8] = owner_of(path.view_of())
                 let at: u64 = match index.lookup(name.to_vec()) { .Some(k) => k, .None => {
                     p.sum.projects.push(Project { path: copy_bytes(name), bytes: 0u64, files: 0u64 })
                     index.insert(name.to_vec(), p.sum.projects.len() - 1u64)
@@ -80,6 +84,23 @@ priv fn plan(outs: [ScanOut], files: [FileRec], f: Found) -> Plan {
                 p.sum.projects[at].files += nb.count
             }
         }
+        // What `waste` counts here beyond that. It counts all copies if one has a name elsewhere,
+        // and all but one otherwise.
+        let first: u64 = 0u64
+        let all: u64 = 0u64
+        let inside: u64 = 0u64
+        for i in g.first..end {
+            let r: FileRec = files[f.nodes[i].first]
+            if r.nlink.to_u64() > f.nodes[i].count { continue }
+            if inside == 0u64 { first = r.blocks * 512u64 }
+            inside += 1u64
+            all += r.blocks * 512u64
+        }
+        let freed: u64 = p.sum.bytes - before
+        let held: u64 = if inside < g.count { std.num.min(first, all - std.num.min(freed, all)) } else { 0u64 }
+        p.held += held
+        let rest: u64 = freed + (if inside < g.count { held } else { first })
+        if all > rest { p.differ += all - rest }
     }
     p.sum.projects.sort_by(|a: Project, b: Project| -> Ordering { u64_cmp(b.bytes, a.bytes) })
     p
@@ -509,12 +530,29 @@ priv fn tidy(b: [u8], l: Log, mut m: Buffers) needs { std.os.Libc } {
     }
 }
 
+/// Why `waste` counts more than `save` can free.
+priv fn push_stays(mut out: std.bytes.Bytes, p: Plan) {
+    if p.held > 0u64 { out.push_str("\nAnother ${human(p.held)} of copies has to stay: the same files are also there with a name outside\nthese folders, as in a package store or a project that wasn't given, and save doesn't touch those.\n") }
+    if p.differ > 0u64 { out.push_str("\nAnother ${human(p.differ)} of copies has to stay: owner, permissions or disk differ.\n") }
+}
+
+priv fn push_json_stays(mut out: std.bytes.Bytes, p: Plan) {
+    out.push_str(",\"copies_that_stay\":{\"linked_outside_bytes\":${p.held},\"owner_permissions_or_disk_differ_bytes\":${p.differ}}")
+}
+
+/// The words for a reason, for people and for JSON.
+priv fn reason(why: u8) -> str {
+    if why == TRACKED { "in git" } else if why == CACHE { "tool cache" } else if why == BUILT { "build output" } else { "patches packages" }
+}
+
 priv fn push_left(mut out: std.bytes.Bytes, left: Vec<Left>, top: u64) {
     if left.len() == 0u64 { return }
     out.push_str("\nLeft alone:\n")
     let n: u64 = std.num.min(top, left.len())
     for i in 0..n {
-        out.push_str(if left[i].why == TRACKED { "  in git            " } else if left[i].why == CACHE { "  a tool cache      " } else { "  patches packages  " })
+        let r: str = reason(left[i].why)
+        out.push_str("  $r")
+        for _ in r.len()..18u64 { out.push_byte(' ') }
         push_escaped(mut out, left[i].path.view_of())
         out.push_byte('\n')
     }
@@ -527,7 +565,7 @@ priv fn push_json_left(mut out: std.bytes.Bytes, left: Vec<Left>, top: u64) {
         if i > 0u64 { out.push_byte(',') }
         out.push_str("{\"path\":")
         push_json_str(mut out, left[i].path.view_of())
-        out.push_str(if left[i].why == TRACKED { ",\"why\":\"in git\"}" } else if left[i].why == CACHE { ",\"why\":\"tool cache\"}" } else { ",\"why\":\"patches packages\"}" })
+        out.push_str(",\"why\":\"${reason(left[i].why)}\"}")
     }
     out.push_str("],\"left_alone_count\":${left.len()}")
 }
@@ -571,14 +609,23 @@ pub fn save_main(args: Vec<std.bytes.Bytes>) -> u8
             push_json_projects(mut out, p.sum, o.top)
             out.push_byte(',')
             push_json_left(mut out, l.left, o.top)
+            push_json_stays(mut out, p)
+            push_json_hint(mut out, l.single)
             out.push_str(",\"unread\":$unread}\n")
-        } else if p.acts.len() == 0u64 { out.push_str("Nothing to free: no equal package files that take space twice.\n"); push_left(mut out, l.left, o.top) }
+        } else if p.acts.len() == 0u64 {
+            out.push_str("Nothing to free: no equal package files that save can share.\n")
+            push_stays(mut out, p)
+            push_left(mut out, l.left, o.top)
+            push_hint(mut out, l.single)
+        }
         else {
             out.push_str("Up to ${human(p.sum.bytes)} can be freed: ")
             push_commas(mut out, p.sum.files)
             out.push_str(" package files are copies of others.\n\n")
             push_projects(mut out, p.sum, o.top)
+            push_stays(mut out, p)
             push_left(mut out, l.left, o.top)
+            push_hint(mut out, l.single)
             out.push_str("\nNothing has changed. To free it, run:\n  bclones save --apply")
             for i in 0..o.paths.len() { if o.paths[i].len() > 0u64 && o.paths[i].byte(0u64) == '-' { out.push_str(" --"); break } }
             for i in 0..o.paths.len() { out.push_byte(' '); push_quoted(mut out, o.paths[i].view_of()) }
@@ -647,6 +694,7 @@ pub fn save_main(args: Vec<std.bytes.Bytes>) -> u8
         if log_error == 0i32 { out.push_str("null") } else { push_json_str(mut out, "${std.sys.io_of(log_error, "").kind}") }
         out.push_str(",\"stopped\":$stopped,")
         push_json_left(mut out, l.left, o.top)
+        push_json_stays(mut out, p)
         out.push_str(",\"unread\":$unread,\"undo\":${if undo { "\"bclones undo\"" } else { "null" }}}\n")
     } else if p.acts.len() == 0u64 { out.push_str("Nothing to free: no equal package files that take space twice.\n"); push_left(mut out, l.left, o.top) }
     else {

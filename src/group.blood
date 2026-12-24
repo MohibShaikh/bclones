@@ -71,6 +71,12 @@ pub fn redundant(c: GroupCfg, files: [FileRec], nodes: [Node], g: Group) -> u64 
 
 priv fn u64_cmp(a: u64, b: u64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
 
+pub fn byte_cmp(a: [u8], b: [u8]) -> Ordering {
+    let i: u64 = 0u64
+    while i < a.len && i < b.len { if a[i] != b[i] { return if a[i] < b[i] { .Less } else { .Greater } }; i += 1u64 }
+    u64_cmp(a.len, b.len)
+}
+
 priv fn rec_cmp(a: FileRec, b: FileRec) -> Ordering {
     if a.size != b.size { return u64_cmp(b.size, a.size) }
     if a.ino != b.ino { return u64_cmp(a.ino, b.ino) }

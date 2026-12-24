@@ -1,0 +1,435 @@
+/// `bclones folders`: finds whole folders with the same content. It only reads.
+///
+/// Every folder gets a hash of its sorted entries, from the bottom up. The first round takes the
+/// size of a file for its content, so that only files in folders that may have a twin are read.
+namespace bclones
+
+pub const FOLDERS_HELP: str = "bclones folders: find whole folders that are copies of each other\n\nusage: bclones folders [--json] [--top N] PATH...\n\n      --json       one JSON object, also for errors\n      --top N      number of groups to list (default 10)\n      --cache      remember hashes, and trust those from earlier runs\n  -t, --threads N  number of threads\n\nIt changes nothing. Folders are equal if everything below them is: the names, the\ncontent of every file, hidden and ignored ones too, where symbolic links point, and\nempty folders. Dates, owners and permissions don't count. A folder with something\nunreadable in it, or with a socket, pipe, device or other file system, equals none.\n\nThe size of a group is what deleting all of it but the first folder frees. Files with\na hard link elsewhere free nothing. Folders inside a copy aren't listed again, and the\nfirst folder of a group never loses a part to another group. Folders inside\nnode_modules, site-packages or .git aren't listed, because deleting them breaks what\nthey belong to.\n\nexit status: 0 done, 2 nothing done. What couldn't be read is on standard error.\n"
+
+/// An entry of a folder. `val` is the size or the class of a file, the number of a folder, or the
+/// place of a link in its list.
+@derive(Copy)
+priv struct Item { kind: u8, worker: u32, off: u64, len: u64, val: u64 }
+
+priv const FILE: u8 = 0u8
+priv const FOLDER: u8 = 1u8
+priv const LINK: u8 = 2u8
+
+/// All folders of a scan in one list. `first[w]` is where those of worker `w` start.
+priv struct Tree { first: Vec<u64>, up: Vec<u64>, worker: Vec<u32>, bad: Vec<bool>, order: Vec<u64> }
+
+/// A file and what stands for its content.
+@derive(Copy)
+priv struct Leaf { folder: u64, worker: u32, off: u64, len: u64, val: u64 }
+
+priv struct Twins { folders: Vec<u64>, frees: u64, files: u64, size: u64 }
+
+priv fn Tree.of(outs: [ScanOut]) -> Tree {
+    let t: Tree = Tree { first: [], up: [], worker: [], bad: [], order: [] }
+    let n: u64 = 0u64
+    let deepest: u64 = 0u64
+    for w in 0..outs.len {
+        t.first.push(n)
+        n += outs[w].tree.len()
+    }
+    for w in 0..outs.len {
+        for i in 0..outs[w].tree.len() {
+            let f: Folder = outs[w].tree[i]
+            t.up.push(if f.up == NO_FOLDER { NO_FOLDER } else { t.first[f.up >> 40u64] + (f.up & 0xff_ffff_ffffu64) })
+            t.worker.push(w.to_u32())
+            t.bad.push(f.bad)
+            deepest = std.num.max(deepest, f.depth.to_u64())
+        }
+    }
+    // Deepest first, so that a folder comes after everything in it.
+    let at: Vec<u64> = Vec.filled<u64>(deepest + 2u64, 0u64)
+    for w in 0..outs.len { for i in 0..outs[w].tree.len() { at[deepest - outs[w].tree[i].depth.to_u64() + 1u64] += 1u64 } }
+    for d in 1u64..at.len() { at[d] += at[d - 1u64] }
+    t.order = Vec.filled<u64>(n, 0u64)
+    for w in 0..outs.len {
+        for i in 0..outs[w].tree.len() {
+            let d: u64 = deepest - outs[w].tree[i].depth.to_u64()
+            t.order[at[d]] = t.first[w] + i
+            at[d] += 1u64
+        }
+    }
+    t
+}
+
+priv fn Tree.path(t: Tree, outs: [ScanOut], g: u64) -> [u8] {
+    let w: u64 = t.worker[g].to_u64()
+    let s: Span = outs[w].dirs[g - t.first[w]]
+    outs[w].dir_bytes.view_range(s.off, s.off + s.len)
+}
+
+priv fn Tree.info(t: Tree, outs: [ScanOut], g: u64) -> Folder {
+    let w: u64 = t.worker[g].to_u64()
+    outs[w].tree[g - t.first[w]]
+}
+
+/// What contains something bad can't be compared either.
+priv fn Tree.spread(mut t: Tree) {
+    for g in t.order { if t.bad[g] && t.up[g] != NO_FOLDER { t.bad[t.up[g]] = true } }
+}
+
+priv fn item_name(outs: [ScanOut], i: Item) -> [u8] {
+    if i.kind == FOLDER { return outs[i.worker.to_u64()].dir_bytes.view_range(i.off, i.off + i.len) }
+    outs[i.worker.to_u64()].names.view_range(i.off, i.off + i.len)
+}
+
+/// Marks each folder without a twin as bad. Answers the groups of the others, by their hash.
+priv fn Tree.pair_up(mut t: Tree, outs: [ScanOut], leaves: Vec<Leaf>) -> Vec<Vec<u64>> {
+    let n: u64 = t.up.len()
+    t.spread()
+    // The entries of folder `g` are `items[from[g]..from[g + 1]]`.
+    let from: Vec<u64> = Vec.filled<u64>(n + 1u64, 0u64)
+    for i in 0..leaves.len() { if !t.bad[leaves[i].folder] { from[leaves[i].folder + 1u64] += 1u64 } }
+    for g in 0..n { if t.up[g] != NO_FOLDER && !t.bad[t.up[g]] { from[t.up[g] + 1u64] += 1u64 } }
+    for w in 0..outs.len { for i in 0..outs[w].links.len() { let g: u64 = t.first[w] + outs[w].links[i].dir.to_u64(); if !t.bad[g] { from[g + 1u64] += 1u64 } } }
+    for g in 0..n { from[g + 1u64] += from[g] }
+    let next: Vec<u64> = from.clone()
+    let items: Vec<Item> = Vec.filled<Item>(from[n], Item { kind: FILE, worker: 0u32, off: 0u64, len: 0u64, val: 0u64 })
+    for i in 0..leaves.len() {
+        let l: Leaf = leaves[i]
+        if t.bad[l.folder] { continue }
+        items[next[l.folder]] = Item { kind: FILE, worker: l.worker, off: l.off, len: l.len, val: l.val }
+        next[l.folder] += 1u64
+    }
+    for g in 0..n {
+        let up: u64 = t.up[g]
+        if up == NO_FOLDER || t.bad[up] { continue }
+        let w: u64 = t.worker[g].to_u64()
+        let s: Span = outs[w].dirs[g - t.first[w]]
+        let leaf: u64 = split_leaf(t.path(outs, g)).0
+        items[next[up]] = Item { kind: FOLDER, worker: w.to_u32(), off: s.off + leaf, len: s.len - leaf, val: g }
+        next[up] += 1u64
+    }
+    for w in 0..outs.len {
+        for i in 0..outs[w].links.len() {
+            let l: Link = outs[w].links[i]
+            let g: u64 = t.first[w] + l.dir.to_u64()
+            if t.bad[g] { continue }
+            items[next[g]] = Item { kind: LINK, worker: w.to_u32(), off: l.name.off, len: l.name.len, val: i }
+            next[g] += 1u64
+        }
+    }
+    let digs: Vec<Digest> = Vec.filled<Digest>(n, ZERO_DIGEST)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let good: Vec<u64> = []
+    for g in t.order {
+        if t.bad[g] { continue }
+        good.push(g)
+        if from[g + 1u64] - from[g] > 1u64 { std.slice.sort_by(mut items.items.slice_mut(from[g], from[g + 1u64]), |a: Item, b: Item| -> Ordering { byte_cmp(item_name(outs, a), item_name(outs, b)) }) }
+        // Every part has its length in front or a fixed one, so two lists can't look the same.
+        buf.clear()
+        for k in from[g]..from[g + 1u64] {
+            let i: Item = items[k]
+            buf.push_byte(i.kind)
+            buf.push_u64_le(i.len)
+            buf.push_bytes(item_name(outs, i))
+            if i.kind == FILE { buf.push_u64_le(i.val) }
+            else if i.kind == FOLDER { buf.push_u64_le(digs[i.val].hi); buf.push_u64_le(digs[i.val].lo) }
+            else {
+                let to: Span = outs[i.worker.to_u64()].links[i.val].to
+                buf.push_u64_le(to.len)
+                buf.push_bytes(outs[i.worker.to_u64()].names.view_range(to.off, to.off + to.len))
+            }
+        }
+        digs[g] = hash128(buf.view_of())
+    }
+    good.sort_by(|a: u64, b: u64| -> Ordering { let c: Ordering = digest_cmp(digs[a], digs[b]); if c is .Equal { u64_cmp(a, b) } else { c } })
+    let groups: Vec<Vec<u64>> = []
+    let at: u64 = 0u64
+    while at < good.len() {
+        let end: u64 = at + 1u64
+        while end < good.len() && digs[good[end]] == digs[good[at]] { end += 1u64 }
+        if end - at == 1u64 { t.bad[good[at]] = true }
+        else {
+            let one: Vec<u64> = []
+            for k in at..end { one.push(good[k]) }
+            groups.push(one)
+        }
+        at = end
+    }
+    groups
+}
+
+/// Whether a folder belongs to something that breaks without it. `below` is its path from PATH on.
+priv fn part_of_something(below: [u8]) -> bool {
+    let at: u64 = 0u64
+    while at < below.len {
+        let e: u64 = std.num.min(std.bytes.find_byte(below, at, below.len, '/'), below.len)
+        let name: [u8] = below[at..e]
+        if std.bytes.eq(name, b".git") || (e < below.len && (std.bytes.eq(name, b"node_modules") || std.bytes.eq(name, b"site-packages") || std.bytes.eq(name, b"dist-packages"))) { return true }
+        at = e + 1u64
+    }
+    false
+}
+
+/// The deepest folder that both are in, or `NO_FOLDER`.
+priv fn Tree.common(t: Tree, outs: [ScanOut], a: u64, b: u64) -> u64 {
+    let x: u64 = a
+    let y: u64 = b
+    while x != y {
+        if x == NO_FOLDER || y == NO_FOLDER { return NO_FOLDER }
+        let dx: u32 = t.info(outs, x).depth
+        let dy: u32 = t.info(outs, y).depth
+        if dx >= dy { x = t.up[x] }
+        if dy >= dx { y = t.up[y] }
+    }
+    x
+}
+
+/// What was found, and `shared`: the number of groups that free nothing, because of hard links.
+priv struct Copies { groups: Vec<Twins>, frees: u64, shared: u64 }
+
+priv const STAYS: u8 = 1u8
+priv const GOES: u8 = 2u8
+/// In a group that frees nothing. It isn't listed, so it says nothing about what is inside.
+priv const LINKED: u8 = 3u8
+
+/// Chooses what to list: the largest folders first, and then only what isn't inside a copy.
+priv fn choose(t: Tree, outs: [ScanOut], files: [FileRec], f: Found, move groups: Vec<Vec<u64>>, bases: Vec<u64>) -> Copies {
+    let n: u64 = t.up.len()
+    // The space that goes with a folder: that of files with all their names inside it.
+    let own: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let count: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let size: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let height: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    for x in f.nodes {
+        let at: u64 = NO_FOLDER
+        for k in x.first..(x.first + x.count) {
+            let g: u64 = t.first[files[k].worker.to_u64()] + files[k].dir.to_u64()
+            count[g] += 1u64
+            size[g] += x.size
+            at = if k == x.first { g } else { t.common(outs, at, g) }
+        }
+        if at != NO_FOLDER && files[x.first].nlink.to_u64() == x.count { own[at] += files[x.first].blocks * 512u64 }
+    }
+    for g in t.order {
+        let up: u64 = t.up[g]
+        if up == NO_FOLDER { continue }
+        own[up] += own[g]
+        count[up] += count[g]
+        size[up] += size[g]
+        height[up] = std.num.max(height[up], height[g] + 1u64)
+    }
+    // A folder is always higher than what is in it, and equal folders are equally high.
+    groups.sort_by(|a: Vec<u64>, b: Vec<u64>| -> Ordering { u64_cmp(height[b[0u64]], height[a[0u64]]) })
+    let state: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let c: Copies = Copies { groups: [], frees: 0u64, shared: 0u64 }
+    for g in groups {
+        if count[g[0u64]] == 0u64 { continue }
+        // At most one that is inside a folder that stays, and that one stays too.
+        let safe: u64 = NO_FOLDER
+        let some: Vec<u64> = []
+        let new: bool = false
+        for m in g {
+            let p: [u8] = t.path(outs, m)
+            if part_of_something(p[std.num.min(bases[t.info(outs, m).root.to_u64()], p.len)..p.len]) { continue }
+            let above: u64 = t.up[m]
+            let inside: u8 = 0u8
+            let linked: bool = false
+            while above != NO_FOLDER && inside == 0u8 {
+                if state[above] == LINKED { linked = true } else { inside = state[above] }
+                above = t.up[above]
+            }
+            if !linked { new = true }
+            if inside == GOES { continue }
+            if inside == STAYS {
+                if safe == NO_FOLDER || path_cmp(p, t.path(outs, safe)) is .Less { safe = m }
+                continue
+            }
+            some.push(m)
+        }
+        some.sort_by(|a: u64, b: u64| -> Ordering { path_cmp(t.path(outs, a), t.path(outs, b)) })
+        // Else the one that frees least stays.
+        let first: u64 = safe
+        if first == NO_FOLDER { for m in some { if first == NO_FOLDER || own[m] < own[first] { first = m } } }
+        let w: Twins = Twins { folders: [first], frees: 0u64, files: count[g[0u64]], size: size[g[0u64]] }
+        for m in some { if m != first { w.folders.push(m); w.frees += own[m] } }
+        if w.folders.len() < 2u64 { continue }
+        if w.frees == 0u64 {
+            for m in w.folders { state[m] = LINKED }
+            if new { c.shared += 1u64 }
+            continue
+        }
+        for k in 0..w.folders.len() { state[w.folders[k]] = if k == 0u64 { STAYS } else { GOES } }
+        c.frees += w.frees
+        c.groups.push(w)
+    }
+    c.groups.sort_by(|a: Twins, b: Twins| -> Ordering { if a.frees != b.frees { u64_cmp(b.frees, a.frees) } else { path_cmp(t.path(outs, a.folders[0u64]), t.path(outs, b.folders[0u64])) } })
+    c
+}
+
+/// Two folders that are one, reached by two ways, such as a second mount.
+priv fn Tree.twice(t: Tree, outs: [ScanOut]) -> Option<(u64, u64)> {
+    let all: Vec<u64> = []
+    for g in 0..t.up.len() { if t.info(outs, g).ino != 0u64 { all.push(g) } }
+    all.sort_by(|a: u64, b: u64| -> Ordering {
+        let x: Folder = t.info(outs, a)
+        let y: Folder = t.info(outs, b)
+        if x.ino != y.ino { u64_cmp(x.ino, y.ino) } else if x.dev != y.dev { u64_cmp(x.dev, y.dev) } else { u64_cmp(a, b) }
+    })
+    for i in 1u64..all.len() {
+        let x: Folder = t.info(outs, all[i - 1u64])
+        let y: Folder = t.info(outs, all[i])
+        if x.ino == y.ino && x.dev == y.dev { return .Some((all[i - 1u64], all[i])) }
+    }
+    .None
+}
+
+priv const MOST_PATHS: u64 = 5u64
+priv const MOST_JSON_PATHS: u64 = 100u64
+
+pub fn folders_main(args: Vec<std.bytes.Bytes>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, PassOn, Sys }
+{
+    let parsed: Result<WasteOptions, Fault> = try parse_waste(args, false)
+    let o: WasteOptions = match move parsed {
+        .Ok(v) => v,
+        .Err(Fault.Usage { msg }) => return stop(wants_json(args), "$msg; see bclones folders --help"),
+        .Err(Fault.Refused { msg }) => return stop(wants_json(args), msg),
+        .Err(_) => { try { std.sys.Stdio.write_out(FOLDERS_HELP)? } catch { _ => () }; return 0u8 },
+    }
+    if o.paths.len() == 0u64 { return stop(o.json, "no paths given; try: bclones folders .") }
+    let began: i64 = std.sys.Clock.wall().ns
+    let threads: u64 = std.num.clamp(if o.threads > 0u64 { o.threads } else { std.os.cpu_count() }, 1u64, 64u64)
+    let real: Vec<std.bytes.Bytes> = []
+    for i in 0..o.paths.len() {
+        let w: std.bytes.Bytes = std.bytes.Bytes.new()
+        try { real.push(dir_path(o.paths[i].view_of())?) } catch { std.os.Errno { code } => warn(mut w, "can't read the folder", o.paths[i].view_of(), code) }
+        if w.len() > 0u64 { return stop(o.json, try { std.bytes.to_str(w.view_range(9u64, w.len() - 1u64))? } catch { _ => "can't read a folder" }) }
+    }
+    let jobs: Vec<Job> = []
+    let bases: Vec<u64> = []
+    let spinning: bool = false
+    for i in 0..real.len() {
+        let p: [u8] = real[i].view_of()
+        // A path inside another one is searched with that one.
+        let again: bool = false
+        for k in 0..real.len() {
+            let q: [u8] = real[k].view_of()
+            if k == i || !std.bytes.starts_with(p, q) { continue }
+            if p.len == q.len { if k < i { again = true } } else if q.len == 1u64 || p[q.len] == '/' { again = true }
+        }
+        if again { continue }
+        let stx: std.os.StatxBuf = std.os.zero_statx()
+        let code: i32 = try {
+            let own: std.os.DirFd = std.os.DirFd.open_dir_bytes(p)?
+            defer std.os.DirFd.close_quiet(move own)
+            own.borrow_dir().statx_self(STAT_MASK | MOUNT_MASK, mut stx)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        if code != 0i32 { return stop(o.json, "can't read a folder: ${std.sys.io_of(code, "").kind}") }
+        if !spinning { spinning = rotational(stx_dev(stx)) }
+        jobs.push(Job { path: real[i].clone(), base: p.len, depth: 0u32, root: bases.len().to_u32(), dev: stx_dev(stx), mount: stx.spare[0u64] })
+        bases.push(p.len)
+    }
+    let cfg: ScanCfg = ScanCfg { depth: 0xffff_ffffu64, hidden: true, no_ignore: true, one_fs: true, min: 0u64, max: std.u64.MAX, tree: true }
+    let outs: Vec<ScanOut> = scan(cfg, [], move jobs, threads)
+    let t: Tree = Tree.of(outs.view_of())
+    if t.twice(outs.view_of()) is .Some(two) {
+        let w: std.bytes.Bytes = std.bytes.Bytes.new()
+        w.push_str("these are one folder, reached in two ways: ")
+        push_escaped(mut w, t.path(outs.view_of(), two.0))
+        w.push_str(" and ")
+        push_escaped(mut w, t.path(outs.view_of(), two.1))
+        return stop(o.json, try { std.bytes.to_str(w.view_of())? } catch { _ => "one folder is reached in two ways" })
+    }
+
+    // First by sizes. That leaves few folders, and only their files are read.
+    let leaves: Vec<Leaf> = []
+    for w in 0..outs.len() {
+        for i in 0..outs[w].files.len() {
+            let r: FileRec = outs[w].files[i]
+            leaves.push(Leaf { folder: t.first[w] + r.dir.to_u64(), worker: w.to_u32(), off: r.name_off, len: r.name_len.to_u64(), val: r.size })
+        }
+    }
+    let _ = t.pair_up(outs.view_of(), leaves)
+    let missing: Vec<u64> = Vec.filled<u64>(t.up.len(), 0u64)
+    for w in 0..outs.len() {
+        let kept: Vec<FileRec> = []
+        for i in 0..outs[w].files.len() {
+            let r: FileRec = outs[w].files[i]
+            let g: u64 = t.first[w] + r.dir.to_u64()
+            if t.bad[g] { continue }
+            kept.push(r)
+            missing[g] += 1u64
+        }
+        outs[w].files = kept
+    }
+    let gc: GroupCfg = GroupCfg { rf: 1u64, under: false, match_links: true, isolate: false, roots: bases.len(), threads: if o.threads == 0u64 && spinning { 1u64 } else { threads }, open_files: PassOn.open_files() }
+    let files: Vec<FileRec> = candidates(gc, outs.view_of(), false)
+    let warnings: std.bytes.Bytes = std.bytes.Bytes.new()
+    let found: Found = find_cached(gc, outs.view_of(), files.view_of(), began, o.cache, mut warnings)
+    // Then by content: files are equal if they are in the same group.
+    leaves.clear()
+    for c in 0..found.groups.len() {
+        let g: Group = found.groups[c]
+        for i in g.first..(g.first + g.count) {
+            for k in found.nodes[i].first..(found.nodes[i].first + found.nodes[i].count) {
+                let r: FileRec = files[k]
+                let at: u64 = t.first[r.worker.to_u64()] + r.dir.to_u64()
+                leaves.push(Leaf { folder: at, worker: r.worker, off: r.name_off, len: r.name_len.to_u64(), val: c })
+                missing[at] -= 1u64
+            }
+        }
+    }
+    // A file without an equal, or that can't be read.
+    for g in 0..missing.len() { if missing[g] > 0u64 { t.bad[g] = true } }
+    let twins: Vec<Vec<u64>> = t.pair_up(outs.view_of(), leaves)
+    let c: Copies = choose(t, outs.view_of(), files.view_of(), found, move twins, bases)
+
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..outs.len() { all.push_bytes(outs[i].warnings.view_of()) }
+    all.push_bytes(warnings.view_of())
+    let unread: u64 = print_some(all.view_of())
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let top: u64 = std.num.min(o.top, c.groups.len())
+    if o.json {
+        out.push_str("{\"freeable_bytes\":${c.frees},\"groups\":[")
+        for i in 0..top {
+            let g: Twins = c.groups[i]
+            if i > 0u64 { out.push_byte(',') }
+            out.push_str("{\"freeable_bytes\":${g.frees},\"files_in_each\":${g.files},\"bytes_in_each\":${g.size},\"folder_count\":${g.folders.len()},\"folders\":[")
+            for k in 0..std.num.min(MOST_JSON_PATHS, g.folders.len()) {
+                if k > 0u64 { out.push_byte(',') }
+                push_json_str(mut out, t.path(outs.view_of(), g.folders[k]))
+            }
+            out.push_str("]}")
+        }
+        out.push_str("],\"group_count\":${c.groups.len()},\"already_shared_groups\":${c.shared},\"unread\":$unread}\n")
+        return say(out)
+    }
+    if c.groups.len() == 0u64 { out.push_str("No folders that are whole copies of others and take space.\n") }
+    else {
+        out.push_str("${human(c.frees)} is taken by folders that are whole copies of others.\n")
+        for i in 0..top {
+            let g: Twins = c.groups[i]
+            let h: str = human(g.frees)
+            out.push_byte('\n')
+            for _ in h.len()..11u64 { out.push_byte(' ') }
+            out.push_str("$h  ${g.folders.len()} equal folders with ")
+            push_commas(mut out, g.files)
+            out.push_str(if g.files == 1u64 { " file each\n" } else { " files each\n" })
+            for k in 0..std.num.min(MOST_PATHS, g.folders.len()) {
+                out.push_str("             ")
+                push_escaped(mut out, t.path(outs.view_of(), g.folders[k]))
+                out.push_byte('\n')
+            }
+            if g.folders.len() > MOST_PATHS { out.push_str("             and ${g.folders.len() - MOST_PATHS} more\n") }
+        }
+        if top < c.groups.len() {
+            let rest: u64 = 0u64
+            for i in top..c.groups.len() { rest += c.groups[i].frees }
+            let h: str = human(rest)
+            out.push_byte('\n')
+            for _ in h.len()..11u64 { out.push_byte(' ') }
+            out.push_str("$h  in ${c.groups.len() - top} more groups\n")
+        }
+    }
+    if c.shared > 0u64 { out.push_str("\n${c.shared} more ${if c.shared == 1u64 { "group frees" } else { "groups free" }} nothing, because the files are hard links or take no space.\n") }
+    if c.groups.len() > 0u64 { out.push_str("\nNothing was changed. The sizes are what deleting all but the first folder of a group frees.\nEqual doesn't mean unneeded: something may still use a copy.\n") }
+    say(out)
+}

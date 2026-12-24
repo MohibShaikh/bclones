@@ -1,6 +1,6 @@
 # Using bclones with fclones
 
-bclones changes files only with `save`, and only in `node_modules` folders. For other duplicates use fclones, which reads the reports of bclones:
+`bclones folders` finds whole folders that are copies, which fclones doesn't do. bclones changes files only with `save`, and only in `node_modules` folders. For other duplicates use fclones, which reads the reports of bclones:
 
 ```sh
 bclones group ~/Pictures > report.txt
