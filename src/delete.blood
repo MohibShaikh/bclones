@@ -1300,6 +1300,13 @@ priv fn bring_back(b: [u8], l: Gone, x: Lost, tell: bool, mut t: Back, mut moves
         // the inode by chance. Either way it stays as it is, and the others don't become links to it.
         else if m.stx.ino != x.ino { t.taken(path) }
     }
+    // One of its names can still be aside after a delete that was killed, if something new has its place.
+    let aside: Option<std.bytes.Bytes> = .None
+    for k in 0..x.count {
+        if have is .Some(_) || aside is .Some(_) || missing.len() == 0u64 { break }
+        let p: std.bytes.Bytes = temp_beside(l.name(b, x.first + k), "d", l.tag, x.id, k)
+        if has_content(p.view_of(), x, mut m) && dressed(x, m) { aside = .Some(p) }
+    }
     for k in missing {
         if Sys.stopping() != 0i32 || t.full { t.left += 1u64; continue }
         let path: [u8] = l.name(b, x.first + k)
@@ -1309,6 +1316,10 @@ priv fn bring_back(b: [u8], l: Gone, x: Lost, tell: bool, mut t: Back, mut moves
         if have is .Some(h) {
             let _ = remove(temp.view_of())
             code = Sys.join(zeroed_path(l.name(b, x.first + h)).view_of(), zeroed_path(temp.view_of()).view_of())
+            made = code == 0i32
+        } else if aside is .Some(p) {
+            let _ = remove(temp.view_of())
+            code = Sys.join(zeroed_path(p.view_of()).view_of(), zeroed_path(temp.view_of()).view_of())
             made = code == 0i32
         } else {
             for s in 0..x.sources {

@@ -215,7 +215,7 @@ def audited():
     d = new(); 
     for q in ("keep", "copy"):
         os.mkdir(f"{d}/{q}"); os.chdir(f"{d}/{q}")
-        for n in [200] * ((4080 - len(d) - 6) // 201) + [(4080 - len(d) - 6) % 201 - 3]: os.mkdir("x" * n); os.chdir("x" * n)
+        for n in [200] * ((4080 - len(d) - 6) // 201 - 1) + [(4080 - len(d) - 6) % 201 // 2 + 98] * 2: os.mkdir("x" * n); os.chdir("x" * n)
         open("f", "wb").write(b"deep" * 999); os.chdir(T)
     p = run(d, *a(d)); ok(p.returncode == 0 and not os.path.exists(d + "/copy"), f"a long path: {p.stdout} {p.stderr}"); p = run(d, "undo", "--json"); ok(p.returncode == 0 and sp.run(["diff", "-r", d + "/keep", d + "/copy"], capture_output=True).returncode == 0, f"a long path back: {p.stdout} {p.stderr}"); sp.run(["rm", "-rf", d])
     d = new(); [put(f"{d}/{q}/x.git/{i}", i.encode() * 99) for q in ("keep", "copy") for i in "ab"]; [put(f"{d}/{q}/dist-packages/a", b"p" * 99) for q in ("keep", "copy")]; put(d + "/copy/x.git/own", b"1"); put(d + "/copy/dist-packages/own", b"2"); run(d, *a(d, "--partly")); ok(sorted(os.listdir(d + "/copy")) == ["dist-packages", "x.git"] and len(os.listdir(d + "/copy/x.git")) == 3, "parts of a bare repository or of dist-packages went"); drop(d)
@@ -282,6 +282,12 @@ def again():
         d = new(); [put(f"{d}/{q}/{i}/f", b"%d" % i * 99) for q in ("keep", "copy") for i in range(9)]; [os.symlink("x", f"{d}/{q}/l{i}") for q in ("keep", "copy") for i in range(9)]; full = snap(d); run(d, *a(d)); p = run(d, "undo", "--json", pre=("strace", "-f", "-o", "/dev/null", "-e", f"inject=mkdirat:signal=SIGINT:when={k}")); ok(p.returncode == 1 and logs(d) and js(p)["left"] > 0, f"Ctrl-C at folder {k}: {p.stdout}"); run(d, "undo"); ok(snap(d) == full, "undo after Ctrl-C"); drop(d)
     if shutil.which("setfacl"):
         d = new(); os.mkdir(d + "/par"); [put(f"{d}/{q}/s/f") for q in ("keep", "par/copy")]; sp.run(["setfacl", "-d", "-m", "u:nobody:rwx", d + "/par"], check=True); run(d, "delete", "--apply", d + "/par/copy", "--keep", d + "/keep"); run(d, "undo"); ok(not any(os.listxattr(q) for q in (d + "/par/copy", d + "/par/copy/s", d + "/par/copy/s/f")), "undo gave new folders the access list of the folder around them"); drop(d)
+    # A new file in each place, while one name of a file is aside. Which one depends on the file system.
+    for g in range(6):
+        for k in (1, 2, 3):
+            d, full = two(); run(d, *a(d), pre=("strace", "-f", "-o", "/dev/null", "-e", f"inject=unlinkat:signal=SIGKILL:when={k}")); gone = [q for q in full if not os.path.lexists(q)]
+            if g < len(gone): put(gone[g], b"newer"); run(d, "undo"); os.unlink(gone[g]); p = run(d, "undo", "--json"); ok(snap(d) == full, f"a new file at {gone[g][len(d):]}, killed at {k}: {p.stdout} {[(q[len(d):], v, snap(d).get(q)) for q, v in full.items() if snap(d).get(q) != v]}")
+            drop(d)
     # 26. Many folders to clean up after, and many copies.
     d = new(); [os.makedirs(f"{d}/{q}/{'x' * 90}/{i}") for q in ("keep", "copy") for i in range(6000)]; put(d + "/copy/stay", b"1"); full = snap(d, False); run(d, *a(d, "--partly")); os.makedirs(f"{d}/copy/{'x' * 90}", exist_ok=True); run(d, "undo", pre=("strace", "-f", "-o", "/dev/null", "-e", "inject=renameat2:signal=SIGKILL:when=1")); s = time.time(); p = run(d, "undo", "--json"); ok(time.time() - s < 6 and snap(d, False) == full, f"6,000 unfinished folders: {time.time() - s:.1f} s {p.stdout}"); drop(d)
 def large():
