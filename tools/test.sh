@@ -1,6 +1,7 @@
 #!/bin/sh
 # Runs every test. usage: tools/test.sh FCLONES. Needs python3, cc, git, strace and docker.
-# With ONLY_NATIVE=1, as on ARM, it leaves out the two that need an x86-64 container.
+# On ARM it leaves out the power cuts, because User-Mode Linux is for x86-64 only.
+[ -z "$1" ] || set -- "$(realpath "$1")"
 cd "$(dirname "$0")/.." || exit 1
 [ -x "$1" ] || { echo "usage: tools/test.sh path/to/fclones"; exit 2; }
 t=$(mktemp -d /dev/shm/btest.XXXX); disk=$(mktemp -d "$HOME/bclones-test.XXXX"); trap 'rm -rf "$t" "$disk"' EXIT
@@ -13,8 +14,9 @@ run save-ram python3 tools/save_test.py ./bclones &
 run save-disk env SEED=$$ AT="$disk" python3 tools/save_test.py ./bclones rules moments killed interrupted undo busy &
 run delete python3 tools/delete_test.py ./bclones &
 run delete-disk env AT="$disk" python3 tools/delete_test.py ./bclones moments undo audited again &
-[ -n "$ONLY_NATIVE" ] || run root docker run --rm --platform linux/amd64 --tmpfs /s:size=40m -v "$PWD/bclones:/b:ro" -v "$PWD/tools/root_test.sh:/t:ro" debian:trixie sh /t &
-[ -n "$ONLY_NATIVE" ] || run power tools/power_test.sh ./bclones &
+arch=$(uname -m | sed "s/x86_64/amd64/; s/aarch64/arm64/")
+run root docker run --rm --platform linux/$arch --tmpfs /s:size=40m -v "$PWD/bclones:/b:ro" -v "$PWD/tools/root_test.sh:/t:ro" debian:trixie sh /t &
+[ $arch != amd64 ] || run power tools/power_test.sh ./bclones &
 run limits python3 tools/limits_test.py ./bclones &
 run compare python3 tools/compare.py ./bclones "$1" /usr/share/doc &
 wait

@@ -5,6 +5,7 @@ namespace bclones
 extern service PassOn {
     fn exec(args: [u8], count: u64) -> i32 = "bclones_pass_on";
     fn open_files() -> u64 = "bclones_open_files";
+    fn cpu_known() -> i32 = "bclones_cpu_known";
 }
 
 /// Hands a command that bclones doesn't cover to the real fclones. Returns only if there is none.
@@ -285,6 +286,7 @@ priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.os.Argv, std.tasks.Tasks = std.tasks.PoolTasks, walk.DarwinBulkSys, PassOn, Sys } {
         std.sys.Process.ignore_sigpipe()
+        if PassOn.cpu_known() == 0i32 { return fault("uname doesn't say aarch64 here, as under linux32; nothing was changed") }
         let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
         if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"waste") { return waste_main(args) }
         if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"save") { return save_main(args) }

@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/utsname.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -47,6 +48,17 @@ int32_t bclones_pass_on(const char *args, size_t len, uint64_t count) {
         if (*path) path++;
     }
     return ENOENT;
+}
+
+// Whether the C library and the system agree on the processor. A 64-bit ARM can say that it is a 32-bit
+// one, and then Blood would open folders with the wrong flags.
+int32_t bclones_cpu_known(void) {
+#ifdef __aarch64__
+    struct utsname u;
+    return !uname(&u) && (!strcmp(u.machine, "aarch64") || !strcmp(u.machine, "arm64"));
+#else
+    return 1;
+#endif
 }
 
 // Raises the soft limit of open files as far as allowed, and answers what it is now.

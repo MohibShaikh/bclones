@@ -95,23 +95,23 @@ With `--cache`, a folder that was scanned before takes a fraction of the time. A
 
 ## Install
 
-Linux with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35), on x86-64 from Intel Haswell or AMD Zen on, or on 64-bit ARM such as a Raspberry Pi 3 or newer. Not for macOS or Alpine.
+Linux with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35), on x86-64 from Intel Haswell or AMD Zen on, or on 64-bit ARM with a 64-bit system, such as a Raspberry Pi 3 or newer. Not for macOS or Alpine.
 
 ```sh
 f=bclones-0.4.0-linux-$(uname -m | sed s/aarch64/arm64/)
-curl -LO https://github.com/MohibShaikh/bclones/releases/download/v0.4.0/$f.tar.gz
-curl -LO https://github.com/MohibShaikh/bclones/releases/download/v0.4.0/$f.tar.gz.sha256
-sha256sum -c $f.tar.gz.sha256 && tar xzf $f.tar.gz
-install -D $f/bclones ~/.local/bin/bclones
+curl -fLO https://github.com/MohibShaikh/bclones/releases/download/v0.4.0/$f.tar.gz
+curl -fLO https://github.com/MohibShaikh/bclones/releases/download/v0.4.0/$f.tar.gz.sha256
+sha256sum -c $f.tar.gz.sha256 && tar xzf $f.tar.gz &&
+  install -D $f/bclones ~/.local/bin/bclones
 ```
 
 For Claude Code, if you use it: `mkdir -p ~/.claude/skills && cp -r $f/skills/bclones ~/.claude/skills/`
 
 ## Build and test
 
-`./build.sh` needs Blood 0.0.22, clang 16 or newer and lld. `./dev.sh ./build.sh` does it in a Docker container instead, and `ARM64=1 ./dev.sh ./build.sh arm64` builds for ARM.
+`./build.sh` needs Blood 0.0.22, clang 16 or newer and lld. `./dev.sh ./build.sh` does it in a Docker container instead, and `ARM64=1 ./dev.sh ./build.sh arm64` builds for ARM. The build itself needs an x86-64 computer.
 
-`tools/test.sh path/to/fclones` compares bclones with fclones 0.35.0 on thousands of random ignore files, and on hundreds of random folders with random options and git settings. It also checks that `group`, `folders` and `waste` write nothing, deletes the copies that `folders` finds in random folders and looks at what is left, and tries to make `save`, `delete` and `undo` lose something: it kills them at every step, cuts the power of a virtual computer, damages their logs, fills the disk, and changes files at the worst moment. It needs python3, cc, git, strace and docker. `tools/arm64_test.sh` runs most of them on the ARM program in an emulator. It hasn't been tried on a real ARM computer yet.
+`tools/test.sh path/to/fclones` compares bclones with fclones 0.35.0 on thousands of random ignore files, and on hundreds of random folders with random options and git settings. It also checks that `group`, `folders` and `waste` write nothing, deletes the copies that `folders` finds in random folders and looks at what is left, and tries to make `save`, `delete` and `undo` lose something: it kills them at every step, cuts the power of a virtual computer, damages their logs, fills the disk, and changes files at the worst moment. It needs python3, cc, git, strace and docker. GitHub runs all of it for every change, on x86-64 and on a real ARM server, there without the power cuts. `tools/arm64_test.sh` runs part of it on the ARM program in an emulator.
 
 Blood is pre-alpha, so start with one folder. If a report looks wrong, please open an issue.
 
