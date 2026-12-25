@@ -16,10 +16,10 @@ run delete python3 tools/delete_test.py ./bclones &
 run delete-disk env AT="$disk" python3 tools/delete_test.py ./bclones moments undo audited again &
 arch=$(uname -m | sed "s/x86_64/amd64/; s/aarch64/arm64/")
 run root docker run --rm --platform linux/$arch --tmpfs /s:size=40m -v "$PWD/bclones:/b:ro" -v "$PWD/tools/root_test.sh:/t:ro" debian:trixie sh /t &
-[ $arch != amd64 ] || run power tools/power_test.sh ./bclones &
 run limits python3 tools/limits_test.py ./bclones &
 run compare python3 tools/compare.py ./bclones "$1" /usr/share/doc &
 wait
+[ $arch != amd64 ] || run power tools/power_test.sh ./bclones
 run ignore python3 tools/ignore_test.py ./bclones "$1" 4000
 run fuzz python3 tools/fuzz.py ./bclones "$1" 40
 bad=0

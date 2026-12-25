@@ -2,7 +2,7 @@
 # Cuts the power of a small virtual computer right after save, delete or undo, and looks at the files.
 # usage: power_test.sh BCLONES. Needs docker, which gets the kernel for it from Debian.
 b=$(realpath "$1"); docker image inspect bclones-uml > /dev/null 2>&1 || printf 'FROM debian:trixie\nRUN apt-get update -qq && apt-get install -y -qq --no-install-recommends user-mode-linux e2fsprogs > /dev/null\n' | docker build -q -t bclones-uml - > /dev/null || exit 2
-exec docker run --rm --network none --tmpfs /w:size=1200m,exec --tmpfs /dev/shm:size=3g,exec -v "$b:/b:ro" bclones-uml timeout -k 1 200 sh -c '
+exec docker run --rm --network none --tmpfs /w:size=1200m,exec --tmpfs /dev/shm:size=1g,exec -v "$b:/b:ro" bclones-uml timeout -k 1 400 sh -c '
 cat > /w/init <<"I"
 #!/bin/sh
 mount -t proc p /proc; mount -t sysfs s /sys 2> /dev/null; mount /dev/ubda /mnt; export HOME=/mnt/h PATH=/usr/sbin:/usr/bin:/sbin:/bin; cd /mnt
@@ -35,12 +35,13 @@ boot() {
 }
 one() {
   n=$1$2; sed "s/MODE/$1/g; s/WAIT/$2/" /w/init > /w/i$n; chmod +x /w/i$n
-  for try in 1 2 3; do
+  for try in 1 2 3 4 5 6; do
     rm -f /w/disk$n; truncate -s 48M /w/disk$n; mke2fs -q -t ext4 /w/disk$n; boot $n && break; echo "did not start, $1 $2, try $try"
   done
-  for try in 1 2 3; do boot $n && break; echo "did not start again, $1 $2, try $try"; done
+  for try in 1 2 3 4 5 6; do boot $n && break; echo "did not start again, $1 $2, try $try"; done
   r=$(tr -d "\r" < /w/out$n | grep -a -m 1 RESULT); echo "power lost $2 s after $1: ${r:-no result}"
-  case $r in *": 0 of 10"* | *": 0 of 5"*) ;; *) touch /w/bad; [ -n "$r" ] || tail -c 400 /w/out$n ;; esac
+  case $r in *": 0 of 10"* | *": 0 of 5"*) ;; *) touch /w/bad; [ -n "$r" ] || { grep -m 1 "model name" /proc/cpuinfo; grep -aiE "fail|errno|error|panic|signal|segfault|READY" /w/out$n | head -12; } ;; esac
 }
-for mode in save undo delete back; do for wait in 0 2 7; do one $mode $wait & done; done; wait
+# Three at a time: when the computer is busy, they often crash while they start.
+for mode in save undo delete back; do for wait in 0 2 7; do one $mode $wait & done; wait; done
 [ ! -e /w/bad ]'
