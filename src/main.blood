@@ -247,6 +247,7 @@ pub fn main() -> u8 {
         let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
         if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"waste") { return waste_main(args) }
         if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"save") { return save_main(args) }
+        if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"delete") { return delete_main(args) }
         if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"folders") { return folders_main(args) }
         if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"undo") { return undo_main(args) }
         let parsed: Result<Options, Fault> = try parse(args)

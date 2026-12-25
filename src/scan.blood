@@ -58,7 +58,7 @@ pub struct Folder {
 
 /// A symbolic link in folder `dir`. Name and target are in `names`.
 @derive(Copy)
-pub struct Link { dir: u32, name: Span, to: Span }
+pub struct Link { dir: u32, name: Span, to: Span, ino: u64 }
 
 pub const NO_FOLDER: u64 = 0xffff_ffff_ffff_ffffu64
 
@@ -130,8 +130,10 @@ pub const STAT_MASK: u32 = std.os.STATX_LITE_MTIME | 128u32 | 2u32 | 8u32 | 16u3
 /// Asks statx for the number of the mount, which lands in the first spare field.
 pub const MOUNT_MASK: u32 = 4096u32
 
-pub fn stx_mtime(s: std.os.StatxBuf) -> i64 { s.mtime_sec * 1_000_000_000i64 + s.mtime_nsec.to_i64() }
-pub fn stx_ctime(s: std.os.StatxBuf) -> i64 { s.ctime_sec * 1_000_000_000i64 + s.ctime_nsec.to_i64() }
+/// A time in nanoseconds. What doesn't fit, before 1678 or after 2262, is the largest number.
+priv fn in_ns(sec: i64, nsec: i64) -> i64 { if sec > 9_200_000_000i64 || sec < -9_200_000_000i64 { std.i64.MAX } else { sec * 1_000_000_000i64 + nsec } }
+pub fn stx_mtime(s: std.os.StatxBuf) -> i64 { in_ns(s.mtime_sec, s.mtime_nsec.to_i64()) }
+pub fn stx_ctime(s: std.os.StatxBuf) -> i64 { in_ns(s.ctime_sec, s.ctime_nsec.to_i64()) }
 
 /// Whether a file name passes `--name`. `parse` lets only `*` and plain characters through.
 pub fn name_kept(names: Vec<str>, name: [u8]) -> bool {
@@ -435,7 +437,7 @@ priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut 
                 let at: u64 = out.names.len()
                 out.names.push_bytes(sc.names.view_range(a, e))
                 out.names.push_bytes(to)
-                out.links.push(Link { dir: dir_id, name: Span { off: at, len: e - a }, to: Span { off: at + e - a, len: to.len } })
+                out.links.push(Link { dir: dir_id, name: Span { off: at, len: e - a }, to: Span { off: at + e - a, len: to.len }, ino: it.ino })
                 continue
             }
             if cfg.packages {

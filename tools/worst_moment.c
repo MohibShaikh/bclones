@@ -8,11 +8,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+// AT=syncfs runs $RUN before the first flush of a disk instead. That is after delete has compared.
+int syncfs(int fd) {
+    static int (*real)(int), done;
+    if (!real) real = dlsym(RTLD_NEXT, "syncfs");
+    if (getenv("AT") && !done++) { char *c = strdup(getenv("RUN")); unsetenv("LD_PRELOAD"); if (system(c)) done++; }
+    return real(fd);
+}
 int renameat2(int a, const char *x, int b, const char *y, unsigned f) {
     static int (*real)(int, const char *, int, const char *, unsigned);
     static int n;
     if (!real) real = dlsym(RTLD_NEXT, "renameat2");
-    const char *m = getenv("MODE");
+    const char *m = getenv("AT") ? "none" : getenv("MODE");
     n++;
     if (n == 1 && !strcmp(m, "run")) { char *c = strdup(getenv("RUN")); unsetenv("LD_PRELOAD"); if (system(c)) n += 100; }
     if (n == 1 && !strcmp(m, "keep")) { FILE *k = fopen(getenv("KEEP"), "w"); fputs("EDITED", k); fclose(k); }

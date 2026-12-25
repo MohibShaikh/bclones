@@ -24,7 +24,7 @@ The preview is from my laptop, with other names. The Next.js bars in the graph a
 
 `save` is a preview until you add `--apply`. Then equal files in `node_modules` folders become hard links to one copy, as in pnpm. It compares every byte first, writes an undo log before it touches a file, waits until the copy that stays is on the disk, and never touches files outside `node_modules`. `bclones waste` counts all copies, also those that `save` leaves alone, and warns when other projects link into a `node_modules` folder that you might delete.
 
-**Already on [fclones](https://github.com/pkolaczk/fclones)?** bclones works next to it. `bclones group` takes its options and writes its reports, so `alias fclones=bclones` keeps working, and bclones hands over what it doesn't do itself. New here are `folders`, `waste`, `save` with its rules for `node_modules`, and `undo`. For removing, moving or linking other duplicates, you still need fclones. [How they fit together](docs/fclones.md)
+**Already on [fclones](https://github.com/pkolaczk/fclones)?** bclones works next to it. `bclones group` takes its options and writes its reports, so `alias fclones=bclones` keeps working, and bclones hands over what it doesn't do itself. New here are `folders`, `delete`, `waste`, `save` with its rules for `node_modules`, and `undo`. To remove, move or link single files from a report, you still need fclones. [How they fit together](docs/fclones.md)
 
 ## Know this before `--apply`
 
@@ -51,7 +51,21 @@ This lists folders that are complete copies: a project you cloned twice, an old 
              /home/me/projects/LibAFL-old/fuzzers/full_system
 ```
 
-The size is what you get back if you delete all but the first folder of a group. Files with a hard link elsewhere don't count, because deleting them frees nothing. bclones only lists the folders. Whether something still needs a copy is for you to check.
+The size is what you get back if you delete all but the first folder of a group. Files with a hard link elsewhere don't count, because deleting them frees nothing. Whether something still needs a copy is for you to check.
+
+## Delete a copy, and get it back
+
+```sh
+bclones delete old-backup --keep project            # only says what it would do
+bclones delete --apply old-backup --keep project
+bclones undo
+```
+
+You say what goes and what stays. `old-backup` only goes if everything in it is also in `project`. If a single file, link or empty folder isn't, bclones names it and deletes nothing. With `--partly` it deletes the rest.
+
+There is no trash folder that keeps using the space. The undo log knows where each file still exists, and `undo` makes it again from there, with its name, date, permissions and hard links. For that, the files that you kept have to be unchanged. bclones checks this, and never brings back a file with other content. If something can't come back, it says so and keeps the log.
+
+Before a file goes, bclones compares every byte with the one that stays, waits until that one is on the disk, and writes the undo log.
 
 ## Duplicates of any kind
 
@@ -83,9 +97,9 @@ With `--cache`, a folder that was scanned before takes a fraction of the time. A
 Linux on x86-64 only, with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35) and a CPU from Intel Haswell or AMD Zen on. Not for macOS, ARM or Alpine.
 
 ```sh
-f=bclones-0.3.0-linux-x86_64
-curl -LO https://github.com/MohibShaikh/bclones/releases/download/v0.3.0/$f.tar.gz
-curl -LO https://github.com/MohibShaikh/bclones/releases/download/v0.3.0/$f.tar.gz.sha256
+f=bclones-0.4.0-linux-x86_64
+curl -LO https://github.com/MohibShaikh/bclones/releases/download/v0.4.0/$f.tar.gz
+curl -LO https://github.com/MohibShaikh/bclones/releases/download/v0.4.0/$f.tar.gz.sha256
 sha256sum -c $f.tar.gz.sha256 && tar xzf $f.tar.gz
 install -D $f/bclones ~/.local/bin/bclones
 ```
@@ -96,7 +110,7 @@ For Claude Code, if you use it: `mkdir -p ~/.claude/skills && cp -r $f/skills/bc
 
 `./build.sh` needs Blood 0.0.22, clang 16 or newer and lld. `./dev.sh ./build.sh` does it in a Docker container instead.
 
-`tools/test.sh path/to/fclones` compares bclones with fclones 0.35.0 on thousands of random ignore files, and on hundreds of random folders with random options and git settings. It also checks that `group`, `folders` and `waste` write nothing, deletes the copies that `folders` finds in random folders and looks at what is left, and tries to make `save` and `undo` lose something: it kills them at every step, cuts the power of a virtual computer, damages their logs, fills the disk, and changes files at the worst moment. It needs python3, cc, git, strace and docker.
+`tools/test.sh path/to/fclones` compares bclones with fclones 0.35.0 on thousands of random ignore files, and on hundreds of random folders with random options and git settings. It also checks that `group`, `folders` and `waste` write nothing, deletes the copies that `folders` finds in random folders and looks at what is left, and tries to make `save`, `delete` and `undo` lose something: it kills them at every step, cuts the power of a virtual computer, damages their logs, fills the disk, and changes files at the worst moment. It needs python3, cc, git, strace and docker.
 
 Blood is pre-alpha, so start with one folder. If a report looks wrong, please open an issue.
 

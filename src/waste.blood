@@ -38,7 +38,10 @@ pub fn parse_waste(args: Vec<std.bytes.Bytes>, save: bool) -> WasteOptions fails
 
 /// Whether `--json` is among the arguments, for errors that come before they are understood.
 priv fn wants_json(args: Vec<std.bytes.Bytes>) -> bool {
-    for i in 0..args.len() { if std.bytes.eq(args[i].view_of(), b"--json") { return true } }
+    for i in 0..args.len() {
+        if std.bytes.eq(args[i].view_of(), b"--") { return false }
+        if std.bytes.eq(args[i].view_of(), b"--json") { return true }
+    }
     false
 }
 
@@ -73,6 +76,9 @@ pub fn project_len(path: [u8]) -> u64 {
 pub fn owner_of(path: [u8]) -> [u8] {
     path[0u64..std.num.max(before_build(path[0u64..project_len(path)]), 1u64)]
 }
+
+/// `path` without its last part.
+pub fn above(path: [u8]) -> [u8] { let (leaf, _) = split_leaf(path); path[0u64..(if leaf > 1u64 { leaf - 1u64 } else { leaf })] }
 
 priv fn add_up(outs: [ScanOut], files: [FileRec], f: Found) -> Waste {
     let p: Waste = Waste { bytes: 0u64, files: 0u64, projects: [] }
@@ -145,7 +151,7 @@ priv fn push_json_projects(mut out: std.bytes.Bytes, p: Waste, top: u64) {
     for i in 0..std.num.min(top, p.projects.len()) {
         if i > 0u64 { out.push_byte(',') }
         out.push_str("{\"path\":")
-        push_json_str(mut out, p.projects[i].path.view_of())
+        push_json_path(mut out, p.projects[i].path.view_of())
         out.push_str(",\"bytes\":${p.projects[i].bytes},\"files\":${p.projects[i].files}${if p.projects[i].tied > 0u64 { ",\"shared_with_others_bytes\":${p.projects[i].tied}" } else { "" }}}")
     }
     out.push_str("],\"project_count\":${p.projects.len()}")
@@ -226,9 +232,9 @@ priv fn push_json_uses(mut out: std.bytes.Bytes, uses: Vec<Use>, top: u64) {
     for i in 0..std.num.min(top, uses.len()) {
         if i > 0u64 { out.push_byte(',') }
         out.push_str("{\"path\":")
-        push_json_str(mut out, uses[i].of.view_of())
+        push_json_path(mut out, uses[i].of.view_of())
         out.push_str(",\"by\":")
-        push_json_str(mut out, uses[i].by.view_of())
+        push_json_path(mut out, uses[i].by.view_of())
         out.push_byte('}')
     }
     out.push_str("],\"used_by_others_count\":${uses.len()}")

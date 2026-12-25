@@ -21,13 +21,32 @@ pub shareable extern service Sys {
     fn on_overlay(path: [u8]) -> i32 = "bclones_on_overlay";
     fn read_link(dir: i32, name: [u8], mut to: [u8]) -> i64 = "bclones_read_link";
     fn has_start(path: [u8], start: [u8]) -> i32 = "bclones_has_start";
+    fn make_link(to: [u8], path: [u8]) -> i32 = "bclones_make_link";
+    fn parent(path: [u8]) -> i32 = "bclones_parent";
+    fn move_beside(path: [u8], name: [u8]) -> i32 = "bclones_move_beside";
+    fn move_in(dir: i32, name: [u8], to: [u8]) -> i32 = "bclones_move_in";
+    fn remove_in(dir: i32, name: [u8]) -> i32 = "bclones_remove_in";
+    fn remove(path: [u8], folder: i32) -> i32 = "bclones_remove";
+    fn make_folder(path: [u8], mode: u32) -> i32 = "bclones_make_folder";
+    fn join(from: [u8], path: [u8]) -> i32 = "bclones_join";
+    fn open(path: [u8], flags: i32, mode: u32) -> i32 = "bclones_open";
+    fn link_at(path: [u8], mut to: [u8]) -> i64 = "bclones_link_at";
+    fn folder_trouble(path: [u8]) -> i32 = "bclones_folder_trouble";
+    fn is_fixed(fd: i32) -> i32 = "bclones_is_fixed";
+    fn can_give(uid: u32, gid: u32) -> i32 = "bclones_can_give";
+    fn write_holes(fd: i32, data: [u8], at: u64) -> i32 = "bclones_write_holes";
+    fn set_times(path: [u8], sec: i64, nsec: i64) -> i32 = "bclones_set_times";
+    fn set_owner(path: [u8], uid: u32, gid: u32) -> i32 = "bclones_set_owner";
+    fn set_folder_mode(path: [u8], mode: u32) -> i32 = "bclones_set_folder_mode";
+    fn has_attrs(fd: i32) -> i32 = "bclones_has_attrs";
+    fn is_view(path: [u8]) -> i32 = "bclones_is_view";
     fn catch_stop() = "bclones_catch_stop";
     fn stopping() -> i32 = "bclones_stopping";
 }
 
 pub const SAVE_HELP: str = "bclones save: free disk space taken by equal files in node_modules folders\n\nusage: bclones save [--apply] [--json] [--top N] PATH...\n\n      --apply      do it. Without this, save only says what it could free\n      --json       one JSON object, also for errors\n      --top N      number of projects to list (default 10)\n      --cache      remember hashes. Bytes are compared before a change anyway\n  -t, --threads N  number of threads\n\nEqual package files become hard links to one copy, after every byte is compared.\n\nLeft alone:\n  files with another owner, other permissions or other attributes\n  files that also have a name outside PATH, such as those in the store of pnpm or bun\n  projects that patch packages, and repositories that keep node_modules files in git\n  tool caches, build outputs such as .next, and folders on another file system\n\nKnow this:\n  An edit made in place to a shared file shows up in every project that shares it.\n  That includes install scripts that rewrite files, and anything in a container that\n  can write to a mounted project. Don't share projects that shouldn't trust each other.\n  A shared file has one modification time and one set of permissions, so some files\n  get another date, and a chmod reaches all of them.\n  A program that has a file open while save replaces it goes on with the old one.\n\nCtrl-C stops it between two files. bclones undo takes back what was done.\n\nexit status: 0 done, 1 done in part or the answer was lost, 2 nothing done\n"
 
-pub const UNDO_HELP: str = "bclones undo: give the files of the last save their own copies again\n\nusage: bclones undo [--json] [--forget]\n\n      --json     one JSON object, also for errors\n      --forget   put the log of the last save away, and leave its files shared\n\nRun it again to undo the save before that. It needs the freed space to be free.\n\nexit status: 0 all back, 1 not all or the answer was lost, 2 nothing done\n"
+pub const UNDO_HELP: str = "bclones undo: take back the last save or delete\n\nusage: bclones undo [--json] [--forget]\n\n      --json     one JSON object, also for errors\n      --forget   put the log away, and leave everything as it is now\n\nAfter a save, files get their own copies again. After a delete, bclones makes the\ndeleted files again from the ones that you kept, if those still have the same content.\nRun it again to undo what was done before that. It needs the freed space to be free.\n\nexit status: 0 all back, 1 not all or the answer was lost, 2 nothing done\n"
 
 /// Replace every name of node `dup` with a link to the first name of node `keep`.
 @derive(Copy)
@@ -39,7 +58,7 @@ priv struct Plan { acts: Vec<Act>, sum: Waste, held: u64, differ: u64 }
 
 priv fn same_owner(s: std.os.StatxBuf, f: FileRec) -> bool { s.uid == f.uid && s.gid == f.gid && (s.mode & 0xFFFu16) == (f.mode & 0xFFFu16) }
 
-priv fn alike(a: FileRec, b: FileRec) -> bool { a.dev == b.dev && a.uid == b.uid && a.gid == b.gid && a.mode == b.mode }
+priv fn alike(a: FileRec, b: FileRec) -> bool { a.dev == b.dev && a.uid == b.uid && a.gid == b.gid && a.mode == b.mode && a.mtime != std.i64.MAX && b.mtime != std.i64.MAX }
 
 priv fn plan(outs: [ScanOut], files: [FileRec], f: Found) -> Plan {
     let p: Plan = Plan { acts: [], sum: Waste { bytes: 0u64, files: 0u64, projects: [] }, held: 0u64, differ: 0u64 }
@@ -499,6 +518,47 @@ priv fn open_state() -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.os
     }
 }
 
+/// Starts an undo log in `dir`: its name, the number for temporary names, and the open file.
+priv fn start_log(dir: str, magic: str) -> Result<(str, u64, i32), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, Sys } {
+    let digits: str = "${next_number(dir)}"
+    let name: str = "$dir/undo-"
+    for _ in digits.len()..10u64 { name.push("0") }
+    name.push(digits)
+    let tag: u64 = std.hash.mix64(std.sys.Clock.wall().ns.to_u64() ^ (std.sys.Process.pid().to_u64() << 40u64)) >> 16u64
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    head.push_str(magic)
+    head.push_u64_le(tag)
+    // Before there is a log, so that every log gets its end.
+    Sys.catch_stop()
+    let raw: i32 = -1i32
+    let code: i32 = try { raw = open_append(name, true)?; let c: i32 = append(raw, head.view_of()); if c != 0i32 { c } else { Sys.sync_disk(zeroed_path(dir).view_of()) } } catch { std.os.Errno { code } => code }
+    if code != 0i32 {
+        if raw >= 0i32 { std.os.unlink_quiet(name) }
+        return .Err(if code == std.os.ENOSPC { "the disk is full, and the undo log needs a little room. Delete something small, or set XDG_STATE_HOME to a folder on another disk; nothing was changed" } else { "can't write the undo log $name: ${std.sys.io_of(code, "").kind}; nothing was changed" })
+    }
+    .Ok((name, tag, raw))
+}
+
+/// Cleans up after runs that were killed.
+priv fn tidy_all(dir: str, mut m: Buffers) needs { std.sys.Fs, std.os.Libc, Sys } {
+    let before: Vec<str> = logs(dir)
+    for i in 0..before.len() {
+        let raw: Vec<u8> = try { std.sys.Fs.read("$dir/${before[i]}")? } catch { _ => [] }
+        if is_delete_log(raw.view_of()) {
+            let log: Gone = read_gone(raw.view_of())
+            if !log.dirty { continue }
+            let _ = tidy_gone(raw.view_of(), log, mut m)
+        } else {
+            let log: Log = read_log(raw.view_of())
+            if !log.dirty || log.entries.len() == 0u64 { continue }
+            tidy(raw.view_of(), log, mut m)
+        }
+        let mark: std.bytes.Bytes = std.bytes.Bytes.new()
+        frame(mut mark, [TIDY])
+        let _ = try { add_to("$dir/${before[i]}", mark.view_of())? } catch { _ => 1i32 }
+    }
+}
+
 /// Removes the temporary files of a run that was killed. Only what is known to be ours goes.
 priv fn tidy(b: [u8], l: Log, mut m: Buffers) needs { std.os.Libc } {
     for i in 0..l.entries.len() {
@@ -564,7 +624,7 @@ priv fn push_json_left(mut out: std.bytes.Bytes, left: Vec<Left>, top: u64) {
     for i in 0..std.num.min(top, left.len()) {
         if i > 0u64 { out.push_byte(',') }
         out.push_str("{\"path\":")
-        push_json_str(mut out, left[i].path.view_of())
+        push_json_path(mut out, left[i].path.view_of())
         out.push_str(",\"why\":\"${reason(left[i].why)}\"}")
     }
     out.push_str("],\"left_alone_count\":${left.len()}")
@@ -587,16 +647,7 @@ pub fn save_main(args: Vec<std.bytes.Bytes>) -> u8
     if o.apply {
         match open_state() { .Ok(d) => { dir = d }, .Err(msg) => return stop(o.json, "$msg; nothing was changed") }
         // Links that a killed run left would make files look as if they were part of a store.
-        let before: Vec<str> = logs(dir)
-        for i in 0..before.len() {
-            let raw: Vec<u8> = try { std.sys.Fs.read("$dir/${before[i]}")? } catch { _ => [] }
-            let log: Log = read_log(raw.view_of())
-            if !log.dirty || log.entries.len() == 0u64 { continue }
-            tidy(raw.view_of(), log, mut raws)
-            let mark: std.bytes.Bytes = std.bytes.Bytes.new()
-            frame(mut mark, [TIDY])
-            let _ = try { add_to("$dir/${before[i]}", mark.view_of())? } catch { _ => 1i32 }
-        }
+        tidy_all(dir, mut raws)
     }
     let l: Looked = match look(o, true) { .Ok(l) => l, .Err(msg) => return stop(o.json, msg) }
     let p: Plan = plan(l.outs.view_of(), l.files.view_of(), l.found)
@@ -652,23 +703,7 @@ pub fn save_main(args: Vec<std.bytes.Bytes>) -> u8
             let code: i32 = Sys.sync_disk(z.view_of())
             if code != 0i32 { return stop(o.json, "the disk can't take what is still in memory: ${std.sys.io_of(code, "").kind}; nothing was changed") }
         }
-        let number: u64 = next_number(dir)
-        let digits: str = "$number"
-        let name: str = "$dir/undo-"
-        for _ in digits.len()..10u64 { name.push("0") }
-        name.push(digits)
-        let tag: u64 = std.hash.mix64(std.sys.Clock.wall().ns.to_u64() ^ (std.sys.Process.pid().to_u64() << 40u64)) >> 16u64
-        let head: std.bytes.Bytes = std.bytes.Bytes.new()
-        head.push_str(LOG_MAGIC)
-        head.push_u64_le(tag)
-        // Before there is a log, so that every log gets its end.
-        Sys.catch_stop()
-        let raw: i32 = -1i32
-        let code: i32 = try { raw = open_append(name, true)?; let c: i32 = append(raw, head.view_of()); if c != 0i32 { c } else { Sys.sync_disk(zeroed_path(dir).view_of()) } } catch { std.os.Errno { code } => code }
-        if code != 0i32 {
-            if raw >= 0i32 { std.os.unlink_quiet(name) }
-            return stop(o.json, if code == std.os.ENOSPC { "the disk is full, and the undo log needs a little room. Delete something small, or set XDG_STATE_HOME to a folder on another disk; nothing was changed" } else { "can't write the undo log $name: ${std.sys.io_of(code, "").kind}; nothing was changed" })
-        }
+        let (name, tag, raw) = match start_log(dir, LOG_MAGIC) { .Ok(s) => s, .Err(msg) => return stop(o.json, msg) }
         let show: bool = std.sys.Stdio.is_tty(2i32)
         for d in move apply(l, p.acts.view_of(), raw, tag, show, mut log_error) {
             total.bytes += d.bytes; total.files += d.files; total.unsure += d.unsure; total.logged += d.logged; total.changed += d.changed; total.attrs += d.attrs; total.errors += d.errors
@@ -841,6 +876,8 @@ priv fn undo_some(b: [u8], l: Log, from: u64, to: u64, dir: str, file: str, olde
             match now(path, e, mut m) {
                 Now.Other => {
                     t.other += 1u64
+                    // The only one left of those that shared: it needs no copy, but its own date.
+                    if (try { lstat(path, mut m.stx)?; m.stx.ino == e.keep_ino && m.stx.nlink == 1u32 && stx_mtime(m.stx) == e.keep_mtime } catch { _ => false }) { let (s, ns) = split_time(e.mtime); let _ = Sys.set_times(zeroed_path(path).view_of(), s, ns) }
                     if e.copy != 0u64 && have is .None && (try { lstat(path, mut m.stx)?; m.stx.ino == e.copy } catch { _ => false }) { have = .Some(e.first + k) }
                 },
                 Now.Moved => t.moved += 1u64,
@@ -854,11 +891,9 @@ priv fn undo_some(b: [u8], l: Log, from: u64, to: u64, dir: str, file: str, olde
         let path: [u8] = name_of(b, l, e.first + k)
         try {
             let c: Copy = make_copy(path, e, temp_beside(path, "u", l.tag, e.id, k), i, k, mut m)?
-            if e.count > 1u64 {
-                pairs.push_u64_le(e.id); pairs.push_u64_le(c.ino)
-                // An older save may have shared this file with others, under the inode it had.
-                push_move(mut moves, e.ino, c.ino, if c.edited { c.seen } else { e.mtime })
-            }
+            if e.count > 1u64 { pairs.push_u64_le(e.id); pairs.push_u64_le(c.ino) }
+            // An older run may know this file, or have shared it with others, under the inode it had.
+            push_move(mut moves, e.ino, c.ino, if c.edited { c.seen } else { e.mtime })
             if !disks.contains(stx_dev(m.stx)) { disks.push(stx_dev(m.stx)); samples.push(zeroed_path(c.temp.view_of())) }
             copies.push(c)
         } catch { std.os.Errno { code } => { t.fault("can't restore", path, code); t.left -= 1u64 } }
@@ -867,8 +902,8 @@ priv fn undo_some(b: [u8], l: Log, from: u64, to: u64, dir: str, file: str, olde
         let f: std.bytes.Bytes = std.bytes.Bytes.new()
         frame(mut f, pairs.view_of())
         let _ = try { add_to("$dir/$file", f.view_of())? } catch { _ => 1i32 }
-        tell_older(dir, older, moves)
     }
+    tell_older(dir, older, moves)
     let bad: i32 = 0i32
     for i in 0..samples.len() { let c: i32 = Sys.sync_disk(samples[i].view_of()); if c != 0i32 { bad = c } }
     if bad != 0i32 {
@@ -948,10 +983,15 @@ pub fn undo_main(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.sys.E
         if std.bytes.eq(w, b"--json") { continue }
         if std.bytes.eq(w, b"--forget") { forget = true; continue }
         if std.bytes.eq(w, b"--help") || std.bytes.eq(w, b"-h") { try { std.sys.Stdio.write_out(UNDO_HELP)? } catch { _ => () }; return 0u8 }
-        return stop(json, if w.len > 0u64 && w[0u64] == '-' { "undo doesn't know that option; see bclones undo --help" } else { "undo takes no paths: it takes back the last save as a whole" })
+        return stop(json, if w.len > 0u64 && w[0u64] == '-' { "undo doesn't know that option; see bclones undo --help" } else { "undo takes no paths: it takes back the last save or delete as a whole" })
     }
     let .Some(place) = state_dir() else { return stop(json, "HOME isn't set, so the undo log can't be found") }
-    if logs(place).len() == 0u64 { return stop(json, "nothing to undo") }
+    if logs(place).len() == 0u64 {
+        // A run that has only just begun has no log yet.
+        let begun: bool = try { std.sys.Fs.exists("$place/lock")? } catch { _ => false }
+        if begun { if take_lock(place) is .Busy { return stop(json, "another bclones is changing files; try again when it is done") } }
+        return stop(json, "nothing to undo")
+    }
     let dir: str = match open_state() { .Ok(d) => d, .Err(msg) => return stop(json, msg) }
     let all: Vec<str> = logs(dir)
     let raw: Vec<u8> = []
@@ -968,6 +1008,7 @@ pub fn undo_main(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.sys.E
         file = ""
     }
     if file == "" { return stop(json, "nothing to undo") }
+    if is_delete_log(raw.view_of()) { return undo_delete(raw.view_of(), dir, file, all, json, forget) }
     let name: str = "$dir/$file"
     let away: str = "$dir/kept-$file"
     let out: std.bytes.Bytes = std.bytes.Bytes.new()

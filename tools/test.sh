@@ -10,7 +10,8 @@ run waste python3 tools/waste_test.py ./bclones &
 run folders python3 tools/folders_test.py ./bclones 600 &
 run save-ram python3 tools/save_test.py ./bclones &
 run save-disk env SEED=$$ AT="$HOME/.cache" python3 tools/save_test.py ./bclones rules moments killed interrupted undo busy &
-run root docker run --rm --tmpfs /s:size=40m -v "$PWD/bclones:/b:ro" -v "$PWD/tools/root_test.sh:/t:ro" debian:trixie sh /t &
+run delete python3 tools/delete_test.py ./bclones &
+run root docker run --rm --platform linux/amd64 --tmpfs /s:size=40m -v "$PWD/bclones:/b:ro" -v "$PWD/tools/root_test.sh:/t:ro" debian:trixie sh /t &
 run power tools/power_test.sh ./bclones &
 run limits python3 tools/limits_test.py ./bclones &
 run compare python3 tools/compare.py ./bclones "$1" /usr/share/doc &
