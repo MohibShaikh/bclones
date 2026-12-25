@@ -385,7 +385,7 @@ pub fn look(o: WasteOptions, share: bool) -> Result<Looked, str>
         if w.len() > 0u64 { return .Err((try { std.bytes.to_str(w.view_range(9u64, w.len() - 1u64))? } catch { _ => "can't read a folder" })) }
     }
     let cfg: ScanCfg = ScanCfg { depth: 0xffff_ffffu64, hidden: true, no_ignore: true, one_fs: true, min: 1u64, max: std.u64.MAX, packages: true, share, links: !share }
-    let outs: Vec<ScanOut> = scan(cfg, [], move jobs, threads)
+    let outs: Vec<ScanOut> = scan(cfg, Wanted {}, move jobs, threads)
     let io_threads: u64 = if o.threads == 0u64 && spinning { 1u64 } else { threads }
     let gc: GroupCfg = GroupCfg { rf: 1u64, under: false, match_links: false, isolate: false, roots: o.paths.len(), threads: io_threads, open_files: PassOn.open_files() }
     let files: Vec<FileRec> = candidates(gc, outs.view_of(), o.paths.len() > 1u64)

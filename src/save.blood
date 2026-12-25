@@ -258,10 +258,8 @@ priv fn next_number(dir: str) -> u64 needs { std.sys.Fs } {
     most + 1u64
 }
 
-priv const NOFOLLOW: i32 = 131072i32
-
 priv fn open_read(path: [u8]) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
-    open_path(path, std.os.O_RDONLY | std.os.O_NONBLOCK | NOFOLLOW, 0u32)?
+    open_path(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32)?
 }
 
 /// Why a file was left as it was.

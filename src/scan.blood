@@ -135,12 +135,6 @@ priv fn in_ns(sec: i64, nsec: i64) -> i64 { if sec > 9_200_000_000i64 || sec < -
 pub fn stx_mtime(s: std.os.StatxBuf) -> i64 { in_ns(s.mtime_sec, s.mtime_nsec.to_i64()) }
 pub fn stx_ctime(s: std.os.StatxBuf) -> i64 { in_ns(s.ctime_sec, s.ctime_nsec.to_i64()) }
 
-/// Whether a file name passes `--name`. `parse` lets only `*` and plain characters through.
-pub fn name_kept(names: Vec<str>, name: [u8]) -> bool {
-    for i in 0..names.len() { if walk.glob_at_bytes(names[i], name, walk.CaseMode.Sensitive) { return true } }
-    names.len() == 0u64
-}
-
 pub fn stx_dev(s: std.os.StatxBuf) -> u64 { (s.dev_major.to_u64() << 32u64) | s.dev_minor.to_u64() }
 
 /// Whether a name inside `node_modules` belongs to a tool, and isn't a folder with packages.
@@ -387,10 +381,11 @@ pub fn read_file_at(dir: std.os.DirFd, name: [u8], mut out: std.bytes.Bytes) -> 
     } catch { std.os.Errno { code } => if code == std.os.ENOENT || code == std.os.ELOOP { NO_FILE } else { code } }
 }
 
-priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut sc: Scratch, mut out: ScanOut, mut stack: std.VecDeque<Job>) -> u64
+priv fn scan_dir(cfg: ScanCfg, want: Wanted, move job: Job, worker: u32, mut sc: Scratch, mut out: ScanOut, mut stack: std.VecDeque<Job>) -> u64
     needs { std.os.Libc, walk.DarwinBulkSys, Sys }
 {
     let made: u64 = 0u64
+    let picky: bool = want.paths.len() + want.not.len() > 0u64
     let dir_id: u32 = std.u32.MAX
     if cfg.tree {
         dir_id = out.dirs.len().to_u32()
@@ -496,12 +491,17 @@ priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut 
                 if job.depth.to_u64() + 1u64 > cfg.depth { continue }
                 let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(full + e - a + 2u64)
                 join_into(mut p, job.path.view_of(), sc.names.view_range(a, e))
+                if picky && !want.enters(p.view_of()) { continue }
                 stack.push_back(Job { path: p, base: job.base, depth: job.depth + 1u32, root: job.root, dev: job.dev, ignores: job.ignores.clone(), pkg, why: job.why, mount: job.mount, up: if cfg.tree { place(worker.to_u64(), dir_id.to_u64()) } else { NO_FOLDER } })
                 made += 1u64
                 continue
             }
             if closed { continue }
-            if !name_kept(names, sc.names.view_range(a, e)) { continue }
+            if !want.names_it(sc.names.view_range(a, e)) { continue }
+            if picky {
+                join_into(mut sc.path, job.path.view_of(), sc.names.view_range(a, e))
+                if !want.places_it(sc.path.view_of()) { continue }
+            }
             let bad: i32 = try { dir.statx_in(sc.names, a, e - a, STAT_FLAGS, STAT_MASK, mut sc.stx)?; 0i32 } catch { std.os.Errno { code } => code }
             if bad != 0i32 {
                 join_into(mut sc.path, job.path.view_of(), sc.names.view_range(a, e))
@@ -528,7 +528,7 @@ priv fn scan_dir(cfg: ScanCfg, names: Vec<str>, move job: Job, worker: u32, mut 
     made
 }
 
-priv fn scan_worker(cfg: ScanCfg, names: Vec<str>, worker: u32, ch: std.sync.Channel<Job>, pending: std.sync.Atomic<u64>, idle: std.sync.Atomic<u64>) -> ScanOut
+priv fn scan_worker(cfg: ScanCfg, want: Wanted, worker: u32, ch: std.sync.Channel<Job>, pending: std.sync.Atomic<u64>, idle: std.sync.Atomic<u64>) -> ScanOut
     needs { std.os.Libc, walk.DarwinBulkSys, Sys }
 {
     let out: ScanOut = ScanOut.new()
@@ -542,7 +542,7 @@ priv fn scan_worker(cfg: ScanCfg, names: Vec<str>, worker: u32, ch: std.sync.Cha
             let _ = idle.fetch_sub(1u64, std.sync.Ordering.AcqRel)
         }
         let .Some(job) = move next else { break }
-        let made: u64 = scan_dir(cfg, names, move job, worker, mut sc, mut out, mut stack)
+        let made: u64 = scan_dir(cfg, want, move job, worker, mut sc, mut out, mut stack)
         // The children are counted before their parent retires, so `pending` can't touch zero early.
         if made > 0u64 { let _ = pending.fetch_add(made, std.sync.Ordering.AcqRel) }
         if pending.fetch_sub(1u64, std.sync.Ordering.AcqRel) == 1u64 { std.sync.Channel.close(ch); break }
@@ -555,7 +555,7 @@ priv fn scan_worker(cfg: ScanCfg, names: Vec<str>, worker: u32, ch: std.sync.Cha
     out
 }
 
-pub fn scan(cfg: ScanCfg, names: Vec<str>, move roots: Vec<Job>, threads: u64) -> Vec<ScanOut>
+pub fn scan(cfg: ScanCfg, want: Wanted, move roots: Vec<Job>, threads: u64) -> Vec<ScanOut>
     needs { std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, Sys }
 {
     if roots.len() == 0u64 { return [] }
@@ -564,7 +564,7 @@ pub fn scan(cfg: ScanCfg, names: Vec<str>, move roots: Vec<Job>, threads: u64) -
     let ch: std.sync.Channel<Job> = std.sync.Channel.unbounded<Job>()
     for j in move roots { let _ = ch.send(move j) }
     let outs: Vec<ScanOut> = std.tasks.run_workers<ScanOut>(threads, |k: u64| -> ScanOut {
-        scan_worker(cfg, names, k.to_u32(), ch, pending, idle)
+        scan_worker(cfg, want, k.to_u32(), ch, pending, idle)
     })
     std.sync.Channel.release(move ch)
     outs

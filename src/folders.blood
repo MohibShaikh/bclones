@@ -327,7 +327,7 @@ pub fn folders_main(args: Vec<std.bytes.Bytes>) -> u8
         bases.push(p.len)
     }
     let cfg: ScanCfg = ScanCfg { depth: 0xffff_ffffu64, hidden: true, no_ignore: true, one_fs: true, min: 0u64, max: std.u64.MAX, tree: true }
-    let outs: Vec<ScanOut> = scan(cfg, [], move jobs, threads)
+    let outs: Vec<ScanOut> = scan(cfg, Wanted {}, move jobs, threads)
     let t: Tree = Tree.of(outs.view_of())
     if t.twice(outs.view_of()) is .Some(two) {
         let w: std.bytes.Bytes = std.bytes.Bytes.new()

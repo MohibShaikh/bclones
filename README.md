@@ -71,6 +71,7 @@ Before a file goes, bclones compares every byte with the one that stays, waits u
 
 ```sh
 bclones group ~/Pictures
+bclones group --exclude '**/target/**' --exclude '**/.git/**' ~/projects
 ```
 
 The report works as input for fclones:

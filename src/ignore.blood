@@ -364,6 +364,7 @@ pub fn global_ignore() -> Setting needs { std.sys.Env, std.os.Libc } {
         let here: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
         let _ = read_file_at(here, p.view_of(), mut data)
         let _ = std.os.DirFd.into_raw(move here)
+        if odd_letters(data.view_of()) { return Setting.Unsure }
         let (at, end) = excludes_line(data.view_of())
         if at == end { continue }
         let v: [u8] = data.view_range(at, end)
@@ -375,6 +376,28 @@ pub fn global_ignore() -> Setting needs { std.sys.Env, std.os.Libc } {
     let p: std.bytes.Bytes = std.bytes.Bytes.new()
     join_into(mut p, config.view_of(), b"git/ignore")
     Setting.Path { path: p }
+}
+
+/// Whether settings that name `excludesfile` have white space outside ASCII, or a long s, which the
+/// crate takes for an s.
+pub fn odd_letters(d: [u8]) -> bool {
+    let found: bool = false
+    for i in 0..d.len {
+        if d[i] < 0x80u8 { continue }
+        if d[i] == 0xC5u8 && i + 1u64 < d.len && d[i + 1u64] == 0xBFu8 { return true }
+        // `trimmed` knows all white space.
+        if i > 0u64 && trimmed(d[0u64..(i + 1u64)]) <= i - 1u64 { found = true; break }
+    }
+    if !found { return false }
+    let key: [u8] = "excludesfile"
+    let i: u64 = 0u64
+    while i + key.len <= d.len {
+        let same: bool = true
+        for k in 0..key.len { if (d[i + k] | 0x20u8) != key[k] { same = false; break } }
+        if same { return true }
+        i += 1u64
+    }
+    false
 }
 
 priv fn space(c: u8) -> bool { c == ' ' || (c >= 9u8 && c <= 13u8) }
@@ -395,7 +418,10 @@ pub fn excludes_line(d: [u8]) -> (u64, u64) {
         while q < d.len && space(d[q]) { q += 1u64 }
         if q < d.len && d[q] == '=' {
             q += 1u64
+            let from: u64 = q
             while q < d.len && space(d[q]) { q += 1u64 }
+            // Nothing but white space up to the end: its last sign counts as the value.
+            while q == d.len || (q > from && space(d[q]) && d[q] == '\n') { if q == from { break }; q -= 1u64 }
             let e: u64 = std.num.min(std.bytes.find_byte(d, q, d.len, '\n'), d.len)
             if e > q { return (q, e) }
         }

@@ -266,7 +266,7 @@ priv fn look_twice(o: DeleteOptions, move roots: Vec<Root>) -> Result<Plans, str
         jobs.push(Job { path: roots[i].path.clone(), base: p.len, depth: 0u32, root: i.to_u32(), dev: stx_dev(stx), mount: stx.spare[0u64] })
     }
     let cfg: ScanCfg = ScanCfg { depth: 0xffff_ffffu64, hidden: true, no_ignore: true, one_fs: true, min: 0u64, max: std.u64.MAX, tree: true }
-    let outs: Vec<ScanOut> = scan(cfg, [], move jobs, threads)
+    let outs: Vec<ScanOut> = scan(cfg, Wanted {}, move jobs, threads)
     let t: Tree = Tree.of(outs.view_of())
     if t.twice(outs.view_of()) is .Some(_) { return .Err("COPY and ORIGINAL lead to the same folder in two ways, as with a second mount") }
     let n: u64 = t.up.len()

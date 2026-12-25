@@ -1,0 +1,247 @@
+/// Patterns of `--name`, `--path` and `--exclude`, with the exact meaning that they have in fclones
+/// 0.35: `*` and `?` stop at a slash, `**` doesn't, `{a,b}` is either, and `\` takes the meaning away.
+/// `parse` hands everything else to fclones.
+namespace bclones
+
+/// One step of a pattern.
+@derive(Copy)
+pub struct Step { kind: u8, letter: u32 }
+
+priv const LETTER: u8 = 0u8
+/// `?`: one character except a slash.
+priv const ONE: u8 = 1u8
+/// `*`: any number of those.
+priv const MANY: u8 = 2u8
+/// `**`: any number of any characters except a line break.
+priv const ALL: u8 = 3u8
+
+/// `ways`: a path matches if one of them does. Braces make several.
+pub struct Pattern { ways: Vec<Vec<Step>>, fixed: std.bytes.Bytes }
+
+/// What a scan looks for. `paths` and `not` are full paths, and `names` are for the last part.
+pub struct Wanted { names: Vec<Pattern> = [], paths: Vec<Pattern> = [], not: Vec<Pattern> = [] }
+
+/// Whether bclones knows what fclones makes of `g`.
+pub fn known_glob(g: str) -> bool {
+    let b: [u8] = g
+    let open: bool = false
+    // Every brace multiplies the ways that a path can match.
+    let ways: u64 = 1u64
+    let parts: u64 = 1u64
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        i += 1u64
+        if c == '\\' {
+            if i == b.len || !special(b[i]) { return false }
+            i += 1u64
+        }
+        else if c == '{' { if open { return false }; open = true; parts = 1u64 }
+        else if c == ',' { parts += 1u64 }
+        else if c == '}' { if !open { return false }; open = false; ways *= parts; if ways > 64u64 { return false } }
+        else if c == '(' || c == ')' || c == '[' || c == ']' || c == '|' || c == '^' || c == '$' || c < 32u8 { return false }
+    }
+    !open && b.len > 0u64
+}
+
+priv fn special(c: u8) -> bool { c == '*' || c == '?' || c == '{' || c == '}' || c == '[' || c == ']' || c == '(' || c == ')' || c == ',' || c == '!' || c == '\\' }
+
+/// Whether `g` is a pattern for full paths as it is. Others start in the current folder.
+priv fn absolute(g: [u8]) -> bool { std.bytes.starts_with(g, b"/") || std.bytes.starts_with(g, b"**") }
+
+/// The pattern `g`, which `known_glob` has to know. With `base`, for a path below that folder.
+pub fn Pattern.of(g: str, base: Option<std.bytes.Bytes>) -> Pattern {
+    let b: [u8] = g
+    let ways: Vec<Vec<Step>> = [[]]
+    // The regular expression that fclones makes. `could_lead` needs it, letter by letter.
+    let re: std.bytes.Bytes = std.bytes.Bytes.new()
+    if base is .Some(dir) && !absolute(b) {
+        let i: u64 = 0u64
+        while i < dir.len() { literal(mut ways, mut re, dir.view_of(), mut i) }
+        if dir.len() == 0u64 || dir.byte(dir.len() - 1u64) != '/' { { let one: u64 = 0u64; literal(mut ways, mut re, b"/", mut one) } }
+    }
+    // While braces are open: the ways up to them, and those of the parts before this one.
+    let before: Vec<Vec<Step>> = []
+    let done: Vec<Vec<Step>> = []
+    let open: bool = false
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        i += 1u64
+        if c == '{' { open = true; before = ways.clone(); re.push_byte('('); continue }
+        if open && (c == ',' || c == '}') {
+            for w in ways { done.push(w.clone()) }
+            re.push_byte(if c == ',' { '|' } else { ')' })
+            if c == ',' { ways = before.clone() } else { ways = done; done = []; open = false }
+            continue
+        }
+        if c == '*' {
+            let two: bool = i < b.len && b[i] == '*'
+            if two { i += 1u64 }
+            re.push_str(if two { ".*" } else { "[^/]*" })
+            for k in 0..ways.len() { ways[k].push(Step { kind: if two { ALL } else { MANY }, letter: 0u32 }) }
+            continue
+        }
+        if c == '?' {
+            re.push_str("[^/]")
+            for k in 0..ways.len() { ways[k].push(Step { kind: ONE, letter: 0u32 }) }
+            continue
+        }
+        if c != '\\' { i -= 1u64 }
+        literal(mut ways, mut re, b, mut i)
+    }
+    // fclones puts a `$` at the end, and may take it for a plain one.
+    re.push_byte('$')
+    Pattern { ways, fixed: fixed_start(re.view_of()) }
+}
+
+/// Adds the character at `b[at]` as it is, and goes on to the next one.
+priv fn literal(mut ways: Vec<Vec<Step>>, mut re: std.bytes.Bytes, b: [u8], mut at: u64) {
+    let signs: [u8] = b"\\.+*?()|[]{}^$#&-~"
+    if std.bytes.find_byte(signs, 0u64, signs.len, b[at]) < signs.len { re.push_byte('\\') }
+    let from: u64 = at
+    let letter: u32 = next_letter(b, mut at)
+    re.push_bytes(b[from..at])
+    for k in 0..ways.len() { ways[k].push(Step { kind: LETTER, letter }) }
+}
+
+/// The character of valid UTF-8 at `b[at]`, as its bytes in one number. Goes on to the next one.
+priv fn next_letter(b: [u8], mut at: u64) -> u32 {
+    let c: u32 = b[at].to_u32()
+    at += 1u64
+    while at < b.len && (b[at] & 0xC0u8) == 0x80u8 { c = (c << 8u32) | b[at].to_u32(); at += 1u64 }
+    c
+}
+
+/// The start of a regular expression up to its first special sign, as fclones finds it: after one
+/// escaped sign, it takes special signs for plain ones.
+priv fn fixed_start(re: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let escaped: bool = false
+    for i in 0..re.len {
+        let c: u8 = re[i]
+        if !escaped && (c == '.' || c == '^' || c == '$' || c == '(' || c == ')' || c == '{' || c == '}' || c == '[' || c == ']' || c == '|' || c == '+') { break }
+        if !escaped && (c == '?' || c == '*') { if out.len() > 0u64 { out.truncate(out.len() - 1u64) }; break }
+        if escaped && std.text.is_ascii_alpha(c) { break }
+        if c == '\\' { escaped = true; continue }
+        out.push_byte(c)
+    }
+    out
+}
+
+/// Whether a way matches `s`, or with `start` the beginning of it.
+priv fn fits(w: [Step], s: [u8], start: bool) -> bool {
+    // Most patterns begin with the path of a folder.
+    let k: u64 = 0u64
+    let i: u64 = 0u64
+    while k < w.len && w[k].kind == LETTER {
+        if i == s.len || next_letter(s, mut i) != w[k].letter { return false }
+        k += 1u64
+    }
+    if k == w.len { return start || i == s.len }
+    // Which steps can come next, one bit for each. `parse` lets no more than `MOST_STEPS` through.
+    let rest: [Step] = w[k..w.len]
+    let last: u64 = 1u64 << rest.len
+    let now: u64 = 1u64
+    loop {
+        // `*` and `**` can also be nothing.
+        let left: u64 = now
+        while left != 0u64 {
+            let q: u64 = std.u64.trailing_zeros(left)
+            left &= left - 1u64
+            if q < rest.len && (rest[q].kind == MANY || rest[q].kind == ALL) { now |= 2u64 << q; left |= 2u64 << q }
+        }
+        if (now & last) != 0u64 && (start || i == s.len) { return true }
+        if i == s.len || now == 0u64 { return false }
+        // Only `**` is waiting for its next letter: goes straight to where that is.
+        if now == 3u64 && rest.len > 1u64 && rest[0u64].kind == ALL && rest[1u64].kind == LETTER && rest[1u64].letter < 128u32 {
+            let e: u64 = i
+            let c: u8 = rest[1u64].letter.to_u8()
+            while e < s.len && s[e] != c && s[e] != '\n' { e += 1u64 }
+            if e == s.len { return false }
+            i = e
+        }
+        let c: u32 = next_letter(s, mut i)
+        let next: u64 = 0u64
+        left = now & (last - 1u64)
+        while left != 0u64 {
+            let q: u64 = std.u64.trailing_zeros(left)
+            left &= left - 1u64
+            let t: Step = rest[q]
+            if t.kind == LETTER { if t.letter == c { next |= 2u64 << q } }
+            else if t.kind == ONE { if c != 47u32 { next |= 2u64 << q } }
+            else if t.kind == MANY { if c != 47u32 { next |= 1u64 << q } }
+            else if c != 10u32 { next |= 1u64 << q }
+        }
+        now = next
+    }
+}
+
+/// Steps of a pattern after the letters that it begins with.
+priv const MOST_STEPS: u64 = 60u64
+
+/// Whether the pattern is longer than `matches` can follow.
+pub fn Pattern.too_long(p: Pattern) -> bool {
+    for w in p.ways {
+        let k: u64 = 0u64
+        while k < w.len() && w[k].kind == LETTER { k += 1u64 }
+        if w.len() - k > MOST_STEPS { return true }
+    }
+    false
+}
+
+pub fn Pattern.matches(p: Pattern, s: [u8], start: bool) -> bool {
+    for w in p.ways { if fits(w.view_of(), s, start) { return true } }
+    false
+}
+
+/// Whether something below the folder `dir`, which ends in a slash, could match, as fclones sees it.
+priv fn Pattern.could_lead(p: Pattern, dir: [u8]) -> bool {
+    let n: u64 = std.num.min(dir.len, p.fixed.len())
+    std.bytes.eq(p.fixed.view_range(0u64, n), dir[0u64..n])
+}
+
+/// `path` as fclones sees it: what isn't UTF-8 is a replacement character. Puts a slash behind it if asked.
+priv fn as_text(path: [u8], slash: bool, mut out: std.bytes.Bytes) {
+    out.clear()
+    if std.bytes.is_valid_utf8(path) { out.push_bytes(path) } else { let s: str = std.text.from_utf8_lossy(path); out.push_str(s) }
+    if slash && (path.len == 0u64 || path[path.len - 1u64] != '/') { out.push_byte('/') }
+}
+
+/// Whether the search goes into the folder `path`.
+pub fn Wanted.enters(w: Wanted, path: [u8]) -> bool {
+    if w.paths.len() == 0u64 && w.not.len() == 0u64 { return true }
+    let dir: std.bytes.Bytes = std.bytes.Bytes.new()
+    as_text(path, true, mut dir)
+    for p in w.not { if p.matches(dir.view_of(), true) { return false } }
+    for p in w.paths { if p.could_lead(dir.view_of()) { return true } }
+    w.paths.len() == 0u64
+}
+
+/// Whether a file called `name` counts, whatever its folder.
+pub fn Wanted.names_it(w: Wanted, name: [u8]) -> bool {
+    if w.names.len() == 0u64 { return true }
+    if std.bytes.is_valid_utf8(name) {
+        for p in w.names { if p.matches(name, false) { return true } }
+        return false
+    }
+    let s: std.bytes.Bytes = std.bytes.Bytes.new()
+    as_text(name, false, mut s)
+    for p in w.names { if p.matches(s.view_of(), false) { return true } }
+    false
+}
+
+/// Whether the file at `path` counts, whatever its name.
+pub fn Wanted.places_it(w: Wanted, path: [u8]) -> bool {
+    if w.paths.len() == 0u64 && w.not.len() == 0u64 { return true }
+    if std.bytes.is_valid_utf8(path) { return w.places(path) }
+    let s: std.bytes.Bytes = std.bytes.Bytes.new()
+    as_text(path, false, mut s)
+    w.places(s.view_of())
+}
+
+priv fn Wanted.places(w: Wanted, path: [u8]) -> bool {
+    for p in w.not { if p.matches(path, false) { return false } }
+    for p in w.paths { if p.matches(path, false) { return true } }
+    w.paths.len() == 0u64
+}
