@@ -370,6 +370,15 @@ int32_t bclones_is_fixed(int32_t fd) {
     return !statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &x) && (x.stx_attributes & (STATX_ATTR_IMMUTABLE | STATX_ATTR_APPEND));
 }
 
+// The same for a new folder.
+int32_t bclones_plain_folder(const char *path, size_t len) {
+    int fd = bclones_open(path, len, O_RDONLY | O_DIRECTORY, 0);
+    if (fd < 0) return -fd;
+    int code = bclones_clear_xattrs(fd);
+    close(fd);
+    return code;
+}
+
 // Whether this user can give a new file to this owner and group.
 int32_t bclones_can_give(uint32_t uid, uint32_t gid) {
     if (geteuid() == 0) return 1;

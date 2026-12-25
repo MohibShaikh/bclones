@@ -115,7 +115,7 @@ priv struct Plans {
     atomic: Vec<bool>,
     /// By folder: something in it stays, and nothing in it may go.
     held: Vec<bool>, stuck: Vec<bool>, keeps: Vec<bool>,
-    /// Nothing right in this folder can go, because it can't be written.
+    /// By folder: nothing right in it can go, because it can't be written.
     shut: Vec<bool>,
     warnings: std.bytes.Bytes, threads: u64,
 }
@@ -126,8 +126,7 @@ priv fn Plans.settle(mut p: Plans, partly: bool) {
     p.held = Vec.filled<bool>(n, false)
     p.stuck = Vec.filled<bool>(n, false)
     p.keeps = Vec.filled<bool>(n, false)
-    p.shut = Vec.filled<bool>(n, false)
-    for s in p.stays { p.held[s.folder] = true; if s.why == NO_WRITE && s.len == 0u64 { p.shut[s.folder] = true } }
+    for s in p.stays { p.held[s.folder] = true }
     for g in p.tree.order {
         let up: u64 = p.tree.up[g]
         if up == NO_FOLDER { continue }
@@ -367,9 +366,13 @@ priv fn look_twice(o: DeleteOptions, move roots: Vec<Root>) -> Result<Plans, str
             stays.push(Stay { folder: g, worker: w.to_u32(), off: l.name.off, len: l.name.len, why })
         }
     }
+    let shut: Vec<bool> = Vec.filled<bool>(n, false)
     for g in 0..n {
-        if roots[side[g].to_u64()].keep || t.bad[g] { continue }
+        if roots[side[g].to_u64()].keep { continue }
         let dir: [u8] = t.path(outs.view_of(), g)
+        // Whatever else is wrong with it.
+        shut[g] = Sys.can_change(zeroed_path(dir).view_of()) == 0i32
+        if t.bad[g] { continue }
         let why: u8 = if look_at(dir, mut m) != 0i32 { NO_READ } else if Sys.can_give(m.stx.uid, m.stx.gid) == 0i32 { OTHER_OWNER } else if odd_date(m.stx) { ODD_DATE } else {
             let c: i32 = Sys.folder_trouble(zeroed_path(dir).view_of())
             if c == 1i32 { HAS_ATTRS } else if c != 0i32 { NO_WRITE } else { 0u8 }
@@ -434,7 +437,7 @@ priv fn look_twice(o: DeleteOptions, move roots: Vec<Root>) -> Result<Plans, str
             }
         }
     }
-    let p: Plans = Plans { roots, tree: t, side, outs, files, found, cuts, sources, stays, links, atomic, held: [], stuck: [], keeps: [], shut: [], warnings: all, threads: gc.threads }
+    let p: Plans = Plans { roots, tree: t, side, outs, files, found, cuts, sources, stays, links, atomic, held: [], stuck: [], keeps: [], shut, warnings: all, threads: gc.threads }
     p.settle(o.partly)
     .Ok(p)
 }
@@ -601,13 +604,10 @@ priv struct Lost {
     first: u64 = 0u64, count: u64 = 0u64, from: u64 = 0u64, sources: u64 = 0u64,
     /// The inode of the folder that an undo made, or 0.
     made: u64 = 0u64,
-    /// The inode at the time of the delete. `ino` follows what later undos did.
-    was: u64 = 0u64,
 }
 
 /// `whole`: the run came to its end and nothing in the log is damaged.
-/// `inos`: the inode of a name after a later undo, or 0.
-priv struct Gone { tag: u64, items: Vec<Lost>, names: Vec<Span>, inos: Vec<u64>, whole: bool, dirty: bool }
+priv struct Gone { tag: u64, items: Vec<Lost>, names: Vec<Span>, kin: Kin, whole: bool, dirty: bool }
 
 priv fn push_name(mut b: std.bytes.Bytes, name: [u8]) { b.push_u32_le(name.len.to_u32()); b.push_bytes(name) }
 
@@ -632,7 +632,6 @@ priv fn read_item(b: [u8], o: u64, n: u64, mut l: Gone) -> bool {
         flags: b[o + 45u64], dig: Digest { hi: std.bytes.load_u64_le(b, o + 46u64), lo: std.bytes.load_u64_le(b, o + 54u64) }, blocks: std.bytes.load_u64_le(b, o + 62u64), attrs: std.bytes.load_u64_le(b, o + 70u64),
         first: l.names.len(), count: std.bytes.load_u32_le(b, o + 78u64).to_u64(), sources: std.bytes.load_u32_le(b, o + 82u64).to_u64(),
     }
-    x.was = x.ino
     x.from = x.first + x.count
     let q: u64 = o + LOST_HEAD
     for _ in 0..(x.count + x.sources) {
@@ -640,7 +639,6 @@ priv fn read_item(b: [u8], o: u64, n: u64, mut l: Gone) -> bool {
         let len: u64 = std.bytes.load_u32_le(b, q).to_u64()
         if q + 4u64 + len > o + n { return false }
         l.names.push(Span { off: q + 4u64, len })
-        l.inos.push(0u64)
         q += 4u64 + len
     }
     if x.count == 0u64 || (x.kind == GONE_LINK && x.sources == 0u64) { return false }
@@ -649,12 +647,11 @@ priv fn read_item(b: [u8], o: u64, n: u64, mut l: Gone) -> bool {
 }
 
 pub fn read_gone(b: [u8]) -> Gone {
-    let l: Gone = Gone { tag: 0u64, items: [], names: [], inos: [], whole: false, dirty: true }
+    let l: Gone = Gone { tag: 0u64, items: [], names: [], kin: Kin.new(), whole: false, dirty: true }
     let m: [u8] = GONE_MAGIC
     let good: bool = b.len >= GONE_HEAD && std.bytes.eq(b[0u64..m.len], m)
     if good { l.tag = std.bytes.load_u64_le(b, m.len) }
     let told: bool = false
-    let known: Option<Index> = .None
     // Without a good head, the frames after it may still be whole.
     let at: u64 = std.num.min(GONE_HEAD, b.len)
     let ended: bool = false
@@ -677,59 +674,20 @@ pub fn read_gone(b: [u8]) -> Gone {
         if k == END { ended = true; l.dirty = false }
         if k == TIDY { l.dirty = false }
         if k == UNDOING || k == DIRTY { l.dirty = true }
-        if k == GONE_FILE || k == GONE_LINK || k == GONE_FOLDER { if !read_item(b, o, n, mut l) { good = false } }
+        if k == GONE_FILE || k == GONE_LINK || k == GONE_FOLDER { if !read_item(b, o, n, mut l) { good = false } else { let x: Lost = l.items[l.items.len() - 1u64]; l.kin.add(x.ino, x.ino, x.size.to_i64()) } }
         if k == MADE {
             let to: Map<u64, u64> = Map.new()
             let q: u64 = o + 1u64
             while q + 16u64 <= o + n { to.insert(std.bytes.load_u64_le(b, q), std.bytes.load_u64_le(b, q + 8u64)); q += 16u64 }
-            for i in 0..l.items.len() { if l.items[i].kind == GONE_FOLDER { if to.lookup(l.items[i].id) is .Some(ino) { l.items[i].made = ino } } }
+            for i in 0..l.items.len() { if l.items[i].kind == GONE_FOLDER { if to.lookup(l.items[i].id) is .Some(ino) { l.items[i].made = ino; l.kin.add(ino, ino, 0i64) } } }
         }
-        if k == PLACED {
-            if known is .None { known = .Some(l.index(b)) }
-            if known is .Some(x) { l.follow(x, read_places(b, o, o + n)) }
-        }
+        if k == MOVE { l.kin.follow(b, o, o + n) }
     }
     if !told { good = false }
     // Temporary names need a number even if it is lost. This one stays the same from run to run.
     if l.tag == 0u64 { l.tag = (hash128(b[0u64..std.num.min(GONE_HEAD, b.len)]).hi >> 16u64) | 1u64 }
     l.whole = good && ended
     l
-}
-
-/// The paths in the log of a delete.
-pub fn gone_paths(b: [u8]) -> Set<Vec<u8>> {
-    let l: Gone = read_gone(b)
-    let v: Set<Vec<u8>> = Set.new()
-    for k in 0..l.names.len() { let _ = v.insert(l.name(b, k).to_vec()) }
-    v
-}
-
-/// All names in the log, with the entry and the name that they belong to.
-priv fn Gone.index(l: Gone, b: [u8]) -> Index {
-    let x: Index = Index.new()
-    for i in 0..l.items.len() {
-        let y: Lost = l.items[i]
-        let n: u64 = if y.kind == GONE_FILE { y.count + y.sources } else if y.kind == GONE_FOLDER { 1u64 } else { 0u64 }
-        for k in 0..n { x.add(l.name(b, y.first + k), (i << 24u64) | k) }
-    }
-    x
-}
-
-/// Takes in where a later undo put things.
-priv fn Gone.follow(mut l: Gone, known: Index, places: Vec<Place>) {
-    for p in places {
-        for w in known.all(p.path.view_of()) {
-            let i: u64 = w >> 24u64
-            let y: Lost = l.items[i]
-            if y.kind == GONE_FOLDER {
-                if y.ino == p.old || y.was == p.old { l.items[i].ino = p.new; l.items[i].size = p.when.to_u64() }
-                if y.made == p.old { l.items[i].made = p.new }
-                continue
-            }
-            let at: u64 = y.first + (w & 0xff_ffffu64)
-            if l.inos[at] == p.old || y.was == p.old { l.inos[at] = p.new }
-        }
-    }
 }
 
 /// Whether this is the log of a delete, even if its first line is damaged.
@@ -1323,7 +1281,7 @@ priv fn has_content(path: [u8], x: Lost, mut m: Buffers) -> bool needs { std.os.
 
 /// Brings back the names of one file.
 /// `tell`: there are older logs, which have to know where it is now.
-priv fn bring_back(b: [u8], l: Gone, x: Lost, tell: bool, mut t: Back, mut moves: Vec<Place>, mut m: Buffers) needs { std.os.Libc, Sys } {
+priv fn bring_back(b: [u8], l: Gone, x: Lost, tell: bool, mut t: Back, mut moves: std.bytes.Bytes, mut m: Buffers) needs { std.os.Libc, Sys } {
     // A name that is there already, for the others to link to.
     let have: Option<u64> = .None
     let missing: Vec<u64> = []
@@ -1336,7 +1294,7 @@ priv fn bring_back(b: [u8], l: Gone, x: Lost, tell: bool, mut t: Back, mut moves
         if dressed(x, m) {
             // It never went, or an earlier undo made it.
             if have is .None { have = .Some(k) }
-            if tell && m.stx.ino != x.ino { moves.push(Place { old: x.ino, new: m.stx.ino, when: x.mtime, path: copy_bytes(path) }) }
+            if tell && m.stx.ino != x.ino { push_move(mut moves, x.ino, m.stx.ino, x.mtime) }
         }
         // It never went, and somebody gave it other permissions or another date. Or it is new, and has
         // the inode by chance. Either way it stays as it is, and the others don't become links to it.
@@ -1356,8 +1314,7 @@ priv fn bring_back(b: [u8], l: Gone, x: Lost, tell: bool, mut t: Back, mut moves
             for s in 0..x.sources {
                 if made || (x.flags & SAME_FILE) == 0u8 { break }
                 let from: [u8] = l.name(b, x.from + s)
-                let ino: u64 = l.inos[x.from + s]
-                if !has_content(from, x, mut m) || m.stx.ino != (if ino != 0u64 { ino } else { x.ino }) || !dressed(x, m) { continue }
+                if !has_content(from, x, mut m) || l.kin.time(x.ino, m.stx.ino) is .None || !dressed(x, m) { continue }
                 made = Sys.join(zeroed_path(from).view_of(), zeroed_path(temp.view_of()).view_of()) == 0i32
             }
             code = try {
@@ -1377,7 +1334,7 @@ priv fn bring_back(b: [u8], l: Gone, x: Lost, tell: bool, mut t: Back, mut moves
         if placed != 0i32 { let _ = remove(temp.view_of()); t.fault(path, placed); continue }
         t.files += 1u64
         if have is .None { have = .Some(k) }
-        if tell && there(path, mut m) { moves.push(Place { old: x.ino, new: m.stx.ino, when: x.mtime, path: copy_bytes(path) }) }
+        if tell && there(path, mut m) { push_move(mut moves, x.ino, m.stx.ino, x.mtime) }
     }
 }
 
@@ -1413,10 +1370,24 @@ pub fn undo_delete(b: [u8], dir: str, file: str, earlier: Vec<str>, json: bool, 
     let m: Buffers = Buffers { a: std.bytes.Bytes.zeroed(READ), b: std.bytes.Bytes.new(), stx: std.os.zero_statx() }
     if forget {
         let stuck: u64 = tidy_gone(b, l, mut m)
+        // What an undo that was stopped has brought back already. Older logs have to know that.
+        let moves: std.bytes.Bytes = std.bytes.Bytes.new()
+        moves.push_byte(MOVE)
+        let is_back: u64 = 0u64
+        for x in l.items {
+            for k in 0..x.count {
+                if !there(l.name(b, x.first + k), mut m) { continue }
+                if x.kind == GONE_FOLDER { if x.made != 0u64 && l.kin.time(x.made, m.stx.ino) is .Some(_) { push_move(mut moves, x.ino, m.stx.ino, born(m.stx)) } }
+                else { is_back += 1u64; push_move(mut moves, x.ino, m.stx.ino, stx_mtime(m.stx)) }
+            }
+        }
+        let told: i32 = tell_older(dir, earlier, moves)
+        if told != 0i32 { return stop(json, "can't write to the logs of earlier runs: ${std.sys.io_of(told, "").kind}; the log stays") }
         try { std.sys.Fs.rename(name, away)? } catch { e => return stop(json, "can't put the undo log away: ${e.kind}") }
-        if json { out.push_str("{\"forgotten\":${l.items.len()},\"left_under_temporary_names\":$stuck,\"earlier_runs\":${earlier.len()}}\n") }
+        if json { out.push_str("{\"forgotten\":${l.items.len()},\"there_again\":$is_back,\"left_under_temporary_names\":$stuck,\"earlier_runs\":${earlier.len()}}\n") }
         else {
-            out.push_str("What was deleted stays deleted. The log is now $away\n")
+            out.push_str("What is still deleted stays deleted. The log is now $away\n")
+            if is_back > 0u64 { push_commas(mut out, is_back); out.push_str(" of the files and links are there again.\n") }
             if stuck > 0u64 { out.push_str("$stuck files are still there under names that start with .bclones-tmp-, beside something new that has their name.\n") }
         }
         return say(out)
@@ -1428,14 +1399,14 @@ pub fn undo_delete(b: [u8], dir: str, file: str, earlier: Vec<str>, json: bool, 
     if noted != 0i32 { return stop(json, "can't write to the undo log $name: ${std.sys.io_of(noted, "").kind}; nothing was changed") }
     let stuck: u64 = tidy_gone(b, l, mut m)
     Sys.catch_stop()
-    let older: Vec<Older> = read_older(dir, earlier)
-    let tell: bool = older.len() > 0u64
+    let tell: bool = earlier.len() > 0u64
     let t: Back = Back { warnings: std.bytes.Bytes.new() }
     // Folders were logged deepest first, so from the end they come before what is in them.
     let folders: Vec<u64> = []
     for i in 0..l.items.len() { if l.items[i].kind == GONE_FOLDER { folders.push(i) } }
     let made: Vec<bool> = Vec.filled<bool>(l.items.len(), false)
-    let moves: Vec<Place> = []
+    let moves: std.bytes.Bytes = std.bytes.Bytes.new()
+    moves.push_byte(MOVE)
     let new: std.bytes.Bytes = std.bytes.Bytes.new()
     new.push_byte(MADE)
     // Missing folders are made under a temporary name, with all missing ones in them, then noted in
@@ -1451,7 +1422,7 @@ pub fn undo_delete(b: [u8], dir: str, file: str, earlier: Vec<str>, json: bool, 
         else {
             let code: i32 = look_at(path, mut m)
             if code == 0i32 {
-                if (m.stx.mode & 0xF000u16) != 0x4000u16 { t.taken(path) } else if x.made != 0u64 && m.stx.ino == x.made { made[i] = true }
+                if (m.stx.mode & 0xF000u16) != 0x4000u16 { t.taken(path) } else if x.made != 0u64 && l.kin.time(x.made, m.stx.ino) is .Some(_) { made[i] = true }
                 continue
             }
             if code != std.os.ENOENT { t.fault(path, code); continue }
@@ -1462,6 +1433,7 @@ pub fn undo_delete(b: [u8], dir: str, file: str, earlier: Vec<str>, json: bool, 
         let z: std.bytes.Bytes = zeroed_path(temp.view_of())
         // Writable for as long as it is being filled.
         let code: i32 = Sys.make_folder(z.view_of(), 0o700u32)
+        if code == 0i32 { code = Sys.plain_folder(z.view_of()) }
         if code == 0i32 { code = Sys.set_folder_mode(z.view_of(), x.mode | 0o700u32) }
         if code == 0i32 { code = look_at(temp.view_of(), mut m) }
         if code != 0i32 { t.fault(path, code); continue }
@@ -1500,17 +1472,21 @@ pub fn undo_delete(b: [u8], dir: str, file: str, earlier: Vec<str>, json: bool, 
     for i in folders {
         let x: Lost = l.items[i]
         let path: [u8] = l.name(b, x.first)
-        if !there(path, mut m) || (m.stx.mode & 0xF000u16) != 0x4000u16 || (!made[i] && (m.stx.ino != x.ino || born(m.stx) != x.size.to_i64())) { continue }
-        if tell && made[i] { moves.push(Place { old: x.ino, new: m.stx.ino, when: born(m.stx), path: copy_bytes(path) }) }
+        if !there(path, mut m) || (m.stx.mode & 0xF000u16) != 0x4000u16 { continue }
+        // One that never went, or that the undo of a later run made anew.
+        let ours: bool = if l.kin.time(x.ino, m.stx.ino) is .Some(t) { t == born(m.stx) } else { false }
+        if !made[i] && !ours { continue }
+        if tell && made[i] { push_move(mut moves, x.ino, m.stx.ino, born(m.stx)) }
         if !disks.contains(stx_dev(m.stx)) { disks.push(stx_dev(m.stx)); places.push(zeroed_path(path)) }
         let zp: std.bytes.Bytes = zeroed_path(path)
         let (s, ns) = split_time(x.mtime)
         let code: i32 = if made[i] { Sys.set_owner(zp.view_of(), x.uid, x.gid) } else { 0i32 }
         if code == 0i32 { code = Sys.set_times(zp.view_of(), s, ns) }
         if code == 0i32 && made[i] { code = Sys.set_folder_mode(zp.view_of(), x.mode) }
-        if code != 0i32 { t.fault(path, code) }
+        // Only its owner can give a folder a date. If it never went, that is all it lacks.
+        if code != 0i32 && (made[i] || code != std.os.EPERM) { t.fault(path, code) }
     }
-    let unsettled: i32 = tell_older(dir, older, moves)
+    let unsettled: i32 = tell_older(dir, earlier, moves)
     if unsettled != 0i32 { t.warnings.push_str("bclones: can't write to the logs of earlier runs: ${std.sys.io_of(unsettled, "").kind}\n") }
     // The place of these is taken, and was not counted.
     if t.occupied == 0u64 { t.left += stuck }

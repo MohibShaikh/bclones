@@ -222,6 +222,30 @@ def second():
         d = new(); x, y = pair(d); run(d, "save", "--apply", d); [sp.run(["setfacl", "-d", "-m", "u:1:rwx", os.path.dirname(p)]) for p in (x, y)]; run(d, "undo"); ok(not os.listxattr(x) and not os.listxattr(y), "undo gives files an access list")
     d = new(); pair(d, ".cache/c"); run(d, "save", "--apply", *(f"{d}/{p}/node_modules/.cache" for p in "ab")); ok(not shared(*(f"{d}/{p}/node_modules/.cache/c" for p in "ab")), "a tool cache that was named directly")
     d = new(); [put(f"{d}/-d/{p}/node_modules/k/x") for p in "ab"]; o = sp.run([B, "save", "--", "-d"], cwd=d, env=env(d), capture_output=True, text=True).stdout; ok("--apply -- -d" in o, "the suggested command doesn't work for a folder called -d")
+def chains():
+    """Runs that build on each other, from an audit: moved projects, and undos that were cut off."""
+    K = "node_modules/k"; go = lambda d, *a, **k: run(d, *a, **k); DAY = 10**14; files = lambda s: {q: v for q, v in s.items() if K in q and stat.S_ISREG(v[0])}
+    def world(ps, n=8): d = new(); [put(f"{d}/{p}/{K}/{i}", b"%d" % i * 999, 15 * 10**17 + j * DAY) for j, p in enumerate(ps) for i in range(n)]; return d, snap(d, True)
+    def end(d, full, what):
+        u = None
+        for _ in range(6):
+            if not logs(d): break
+            u = go(d, "undo", "--json")
+        now = files(snap(d, True)); ino = [os.stat(q).st_ino for q in now]; ok(now == files(full) and len(set(ino)) == len(ino) and not logs(d) and not temps(d), f"{what}: {u and u.stdout} {[(q[len(d):], v, now.get(q)) for q, v in files(full).items() if now.get(q) != v][:2]}")
+    d, full = world("abx"); go(d, "save", "--apply", d + "/a", d + "/b"); os.mkdir(d + "/old"); [os.rename(f"{d}/{p}", f"{d}/old/{p}") for p in "ab"]; go(d, "save", "--apply", d); go(d, "undo"); p = go(d, "undo"); ok(p.returncode == 1 and logs(d), "moved projects count as done"); [os.rename(f"{d}/old/{p}", f"{d}/{p}") for p in "ab"]; os.rmdir(d + "/old"); os.utime(d, ns=(1, 1)); end(d, full, "moved, saved, undone and moved back")
+    for call in ("syncfs", "renameat2", "fsync"):
+        for sig in ("SIGINT", "SIGKILL"):
+            for k in (1, 2, 5):
+                d, full = world("abx"); go(d, "save", "--apply", d + "/a", d + "/b"); go(d, "save", "--apply", d); go(d, "undo", pre=("strace", "-f", "-o", "/dev/null", "-e", f"inject={call}:signal={sig}:when={k}")); end(d, full, f"two saves, undo cut off by {sig} at {call} {k}")
+                d, full = world("abx"); go(d, "save", "--apply", d + "/a", d + "/b"); go(d, "delete", "--apply", d + "/a", d + "/b", "--keep", d + "/x"); go(d, "undo", pre=("strace", "-f", "-o", "/dev/null", "-e", f"inject={call}:signal={sig}:when={k}")); back = os.path.isfile(f"{d}/b/{K}/7") and os.path.isfile(f"{d}/a/{K}/7") and len(logs(d)) == 2
+                if back: go(d, "undo", "--forget"); end(d, full, f"save, delete, undo cut off by {sig} at {call} {k}, forget")
+                else: end(d, full, f"save, delete, undo cut off by {sig} at {call} {k}")
+    # Files that nobody can find any more, with an inode that only a later undo gave them.
+    d, _ = world("abcz", 1); go(d, "save", "--apply", *(f"{d}/{p}" for p in "abc")); go(d, "delete", "--apply", d + "/b", d + "/c", "--keep", d + "/z"); go(d, "undo"); [os.rename(f"{d}/{p}/{K}", f"{d}/{p}/{K}2") for p in "bc"]; j = js(go(d, "undo", "--json")); ok(shared(f"{d}/b/{K}2/0", f"{d}/c/{K}2/0") and (j["not_found"] or j["moved"]) and glob.glob(d + "-s/bclones/*undo-*"), f"renamed after a delete and undo: {j}")
+    d, full = world("abx", 1); go(d, "save", "--apply", d + "/a", d + "/b"); go(d, "save", "--apply", d); os.chmod(f"{d}/a/{K}/0", 0o600); go(d, "undo"); go(d, "undo"); ok([os.stat(f"{d}/{p}/{K}/0").st_mtime_ns for p in "ab"] == [15 * 10**17, 15 * 10**17 + DAY], "a chmod of a shared file costs its date")
+    for at in range(0, 27, 3):
+        d, full = world("ab"); go(d, "save", "--apply", d); L = logs(d)[0]; b = bytearray(open(L, "rb").read()); b[at] ^= 1; open(L, "wb").write(b); p = go(d, "undo", "--json"); ok(p.returncode == 1 and js(p)["restored"] == 8 and js(p)["log_whole"] is False, f"a damaged first line at {at}: {p.stdout}")
+    d, _ = world("ab"); go(d, "save", "--apply", "-t1", d, pre=("strace", "-f", "-o", "/dev/null", "-e", "inject=renameat2:signal=SIGKILL:when=2")); ok(temps(d), "nothing was left"); go(d, "undo", "--forget"); ok(not temps(d), "forget leaves temporary files")
 def answers():
     d = new(); x, y = pair(d); no = d + "/a/node_modules/no"; os.makedirs(no); os.chmod(no, 0); p = run(d, "save", "--json", d); ok(p.returncode == 0 and js(p).get("unread") == 1 and "no" in p.stderr, "an unreadable folder"); os.chmod(no, 0o755)
     for a in (["save", "--json", "/nope"], ["save", "--json"], ["save", "--json", "--bad", d], ["undo", "--json"], ["undo", "--json", "x"]): p = run(d, *a); ok(p.returncode == 2 and "error" in js(p), f"no JSON error for {a[:3]}")
@@ -243,7 +267,7 @@ def busy():
 def many():
     d = new(); os.makedirs(d + "/a/node_modules"); [put(f"{d}/{'ab'[i % 2]}/node_modules/{i // 1000}/{i}", b"x") for i in range(130000)]; j = js(run(d, "save", "--apply", "--json", d)); ok(j.get("errors") == 0 and 1 < len({os.stat(p).st_ino for p in glob.glob(d + "/*/node_modules/*/*")}) < 5, f"130,000 equal files: {j.get('errors')} errors")
 try:
-    for f in ([globals()[n] for n in sys.argv[2:]] or [rules, stores, left_alone, python, python_audited, python_again, moments, power, second, killed, interrupted, damaged, undo, answers, busy, many]):
+    for f in ([globals()[n] for n in sys.argv[2:]] or [rules, stores, left_alone, python, python_audited, python_again, moments, power, second, killed, interrupted, damaged, undo, chains, answers, busy, many]):
         t = time.time(); f(); print(f"{f.__name__}: {time.time() - t:.0f} s", file=sys.stderr)
     print(f"{total - fails} of {total} checks passed")
 finally: sp.run(["chmod", "-R", "u+rwX", T]); shutil.rmtree(T)
