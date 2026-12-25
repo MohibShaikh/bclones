@@ -57,6 +57,7 @@ COPY can't be a symbolic link. Name the real folder.
 - `original_changed`: can't come back, because the kept file was changed, moved or deleted.
 - `name_taken`: something new is in their place. Ask before you move it away.
 - `left`: an error, or the disk is full. Standard error has the paths.
+- `left_under_temporary_names` after a delete: `bclones undo` puts those back.
 - `log_whole` is false: the delete was cut off, or the log is damaged. What it lists was brought back.
 
 Duplicate files of any kind: `bclones group -f json -o /tmp/dupes.json PATH`. The report can be hundreds of megabytes, so read `.header.stats` first. Never delete files from a report without asking, and never use `--cache` for such a report.

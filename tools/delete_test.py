@@ -1,6 +1,6 @@
 """Tries to make delete and its undo lose, change or misreport something, in folders of its own.
 usage: delete_test.py BCLONES [PART...]. Needs cc and strace."""
-import collections, glob, hashlib, json, os, random, shutil, signal, stat, subprocess as sp, sys, tempfile, time
+import collections, glob, hashlib, json, os, random, resource, shutil, signal, stat, subprocess as sp, sys, tempfile, time
 B = os.path.abspath(sys.argv[1]); here = os.path.dirname(os.path.abspath(__file__)); T = tempfile.mkdtemp(prefix="bdelete-", dir=os.environ.get("AT", "/dev/shm")); fails = total = count = 0
 sp.run(["cc", "-shared", "-fPIC", "-o", f"{T}/worst_moment.so", f"{here}/worst_moment.c", "-ldl"], check=True)
 def ok(c, what):
@@ -202,7 +202,7 @@ def audited():
     # 12, 16, 17, 18, 19, 20.
     d, full = two(lambda d: os.setxattr(d + "/copy/s/1", "user.x", b"1")); j = js(run(d, "delete", "--json", d + "/copy", "--keep", d + "/keep")); ok(j["copies"][0]["goes"] == "nothing" and j["files"] == 0, f"the preview misses attributes: {j}"); drop(d)
     d = new(); put(d + "/keep/a"); put(d + "/copy/only", b"1"); j = js(run(d, "delete", "--json", "--partly", d + "/copy", "--keep", d + "/keep")); ok(j["copies"][0]["goes"] == "nothing", f"goes of nothing: {j}"); put(d + "/copy/sub/x\ny\\z", b"2"); j = js(run(d, "delete", "--json", d + "/copy", d + "/copy/sub", "--keep", d + "/keep")); ok([c["stays_count"] for c in j["copies"]] == [2, 1] and j["copies"][1]["stays"][0]["path"] == d + "/copy/sub/x\ny\\z", f"a copy in a copy: {j}"); drop(d)
-    d = new(); [put(f"{d}/{q}/f") for q in ("keep", "copy")]; os.utime(d + "/copy/f", (10413792000,) * 2); p = run(d, *a(d)); ok(p.returncode == 0 and os.path.exists(d + "/copy/f") and "impossible date" in p.stdout, f"a date after 2262: {p.stdout} {p.stderr}"); ok(run(d, "group", d).returncode == 0, "group with a date after 2262"); drop(d)
+    d = new(); [put(f"{d}/{q}/f") for q in ("keep", "copy")]; os.utime(d + "/copy/f", (10413792000,) * 2); p = run(d, *a(d)); ok(p.returncode == 0 and os.path.exists(d + "/copy/f") and "date out of range" in p.stdout, f"a date after 2262: {p.stdout} {p.stderr}"); ok(run(d, "group", d).returncode == 0, "group with a date after 2262"); drop(d)
     d, full = two(); run(d, *a(d)); os.mkdir(d + "/copy", 0o755); os.utime(d + "/copy", ns=(5 * 10**17,) * 2); put(d + "/keep/s/1", b"other"); run(d, "undo"); run(d, "undo"); s = os.stat(d + "/copy"); ok(s.st_mode & 0o777 == 0o755 and s.st_mtime_ns != full[d + "/copy/s"][5], "undo changed a folder that somebody else made"); drop(d)
     if os.getuid(): d = new(); [put(f"{d}/{q}") for q in ("keep/a", "keep/b", "copy/f")]; run(d, *a(d)); os.chmod(d + "/keep/a", 0); p = run(d, "undo", "--json"); ok(p.returncode == 0 and os.path.exists(d + "/copy/f"), f"the first original can't be read: {p.stdout}"); drop(d)
     # 21, 22, 24, 25.
@@ -219,10 +219,73 @@ def audited():
         open("f", "wb").write(b"deep" * 999); os.chdir(T)
     p = run(d, *a(d)); ok(p.returncode == 0 and not os.path.exists(d + "/copy"), f"a long path: {p.stdout} {p.stderr}"); p = run(d, "undo", "--json"); ok(p.returncode == 0 and sp.run(["diff", "-r", d + "/keep", d + "/copy"], capture_output=True).returncode == 0, f"a long path back: {p.stdout} {p.stderr}"); sp.run(["rm", "-rf", d])
     d = new(); [put(f"{d}/{q}/x.git/{i}", i.encode() * 99) for q in ("keep", "copy") for i in "ab"]; [put(f"{d}/{q}/dist-packages/a", b"p" * 99) for q in ("keep", "copy")]; put(d + "/copy/x.git/own", b"1"); put(d + "/copy/dist-packages/own", b"2"); run(d, *a(d, "--partly")); ok(sorted(os.listdir(d + "/copy")) == ["dist-packages", "x.git"] and len(os.listdir(d + "/copy/x.git")) == 3, "parts of a bare repository or of dist-packages went"); drop(d)
+def again():
+    """Findings of the second audit of delete."""
+    S = dict(LD_PRELOAD=T + "/worst_moment.so", AT="syncfs"); a = lambda d, *m: ["delete", "--apply", "--json", "-t1", *m, d + "/copy", "--keep", d + "/keep"]
+    def two(how=lambda d: None): d = new(); small(d); how(d); return d, snap(d)
+    def back(d): return [run(d, "undo", "--json") for _ in range(len(logs(d)))]
+    temps = lambda d: glob.glob(d + "/**/.bclones-tmp*", recursive=True, include_hidden=True)
+    files = lambda s: {q: v for q, v in s.items() if v[0] == stat.S_IFREG}
+    t = 15 * 10**17; open(T + "/edit.py", "w").write("import os, sys\nfor p in sys.argv[2:]:\n f = open(p, 'r+b'); f.write(b'Z' * 5000); f.close(); os.utime(p, ns=(int(sys.argv[1]),) * 2)\n")
+    # 1, 2. An edit in place that keeps size and date, of the original or between two names of a copy.
+    d = new(); put(d + "/keep/a", b"A" * 5000, t); os.mkdir(d + "/copy"); os.link(d + "/keep/a", d + "/copy/a"); put(d + "/copy/b", b"A" * 5000, t); p = run(d, *a(d), RUN=f"{sys.executable} '{T}/edit.py' {t} '{d}/keep/a'", **S); ok(b"A" * 5000 in {open(q, "rb").read() for q in glob.glob(d + "/copy/*")} and p.returncode == 1, f"the last clean copy: {p.stdout}"); drop(d)
+    for k in (1, 2):
+        d = new(); put(d + "/keep/f", b"A" * 5000, t); put(d + "/copy/f1", b"A" * 5000, t); [os.link(d + "/copy/f1", f"{d}/copy/f{i}") for i in (2, 3)]; p = run(d, *a(d), LD_PRELOAD=T + "/worst_moment.so", MODE="run", WHEN=str(k + 1), RUN=f"{sys.executable} '{T}/edit.py' {t} '{d}'/copy/f*"); left = {open(q, "rb").read() for q in glob.glob(d + "/copy/*")}; ok(b"Z" * 5000 in left and p.returncode == 1, f"an edit after {k} of 3 names went: {len(left)} {p.stdout} {p.stderr}"); drop(d)
+    # 3, 17. Dates and links after save, delete and two undos.
+    N = "node_modules/k"
+    for save, gone, keep in (("abc", "bc", "z"), ("ab", "ab", "z"), ("ab", "b", "z"), ("ab", "a", "z"), ("abc", "c", "a")):
+        for kill in (None, *range(1, 9)):
+            d = new(); [put(f"{d}/{q}/{N}/f", t=(1500 + i) * 10**15) for i, q in enumerate("abcz")]; full = snap(d); run(d, "save", "--apply", *(f"{d}/{q}" for q in save)); run(d, "delete", "--apply", *(f"{d}/{q}" for q in gone), "--keep", f"{d}/{keep}")
+            if kill: run(d, "undo", pre=("strace", "-f", "-o", "/dev/null", "-e", f"inject=utimensat,fsync,renameat2:signal=SIGKILL:when={kill}"))
+            u = back(d); ok(files(snap(d)) == files(full) and not logs(d), f"save {save}, delete {gone}, undo killed at {kill}: {[p.stdout for p in u]} {[(q[len(d):], v[5:], files(full)[q][5:]) for q, v in files(snap(d)).items() if v != files(full)[q]]}"); drop(d)
+    d = new(); x = put(f"{d}/a/{N}/f", t=t); os.makedirs(f"{d}/b/{N}"); os.link(x, f"{d}/b/{N}/f"); put(f"{d}/c/{N}/f", t=t - 10**9); run(d, "delete", "--apply", d + "/b", "--keep", d + "/a"); run(d, "save", "--apply", d + "/a", d + "/c"); run(d, "undo", "--forget"); run(d, "undo"); ok(os.path.samefile(f"{d}/a/{N}/f", f"{d}/b/{N}/f"), "forgetting a save lost a hard link"); drop(d)
+    # 4, 18. New things that get the inode of what went, as on ext4.
+    d = new(); put(d + "/keep/f", b"A" * 5000); put(d + "/copy/f1", b"A" * 5000, t); os.chmod(d + "/copy/f1", 0o644); os.link(d + "/copy/f1", d + "/copy/f2"); run(d, *a(d)); os.mkdir(d + "/copy", 0o755); put(d + "/copy/f1", b"A" * 5000, 17 * 10**17); os.chmod(d + "/copy/f1", 0o600); os.utime(d + "/copy", ns=(17 * 10**17,) * 2); p = run(d, "undo", "--json"); s, c = os.stat(d + "/copy/f2"), os.stat(d + "/copy"); ok((s.st_mode & 0o777, s.st_mtime_ns) == (0o644, t) and not os.path.samefile(d + "/copy/f1", d + "/copy/f2"), f"linked to a new file: {p.stdout}"); drop(d)
+    d = new(); [put(f"{d}/{q}/s/f") for q in ("keep", "copy")]; os.utime(d + "/copy/s", ns=(t, t)); run(d, *a(d)); os.makedirs(d + "/copy/s"); os.utime(d + "/copy/s", ns=(17 * 10**17,) * 2); had = os.stat(d + "/copy/s").st_mtime_ns; run(d, "undo"); ok(os.stat(d + "/copy/s").st_mtime_ns != t, "a new folder got an old date"); drop(d)
+    # 5. No room for the end of a frame.
+    limit = lambda n: lambda: (signal.signal(signal.SIGXFSZ, signal.SIG_IGN), resource.setrlimit(resource.RLIMIT_FSIZE, (n, n)))
+    for room in (18, 60, 500):
+        d = new(); [put(f"{d}/{q}/{i}/f", b"%d" % i * 99) for q in ("keep", "copy") for i in range(120)]; full = snap(d); run(d, *a(d)); L = logs(d)[0]; n = os.path.getsize(L); p = sp.run([B, "undo", "--json"], env={**os.environ, "HOME": d + "-h", "XDG_STATE_HOME": d + "-s"}, capture_output=True, text=True, preexec_fn=limit(n + room)); ok(p.returncode == 2 and not os.path.exists(d + "/copy") and os.path.getsize(L) in (n, n + 17), f"room for {room} bytes: {p.stdout} {os.path.getsize(L) - n}"); p = run(d, "undo", "--json"); ok(p.returncode == 0 and snap(d) == full, f"undo after a full disk: {p.stdout}"); drop(d)
+    d = new(); [put(f"{d}/{q}/{i}", b"%d" % i * 99, t) for q in "kab" for i in range(200)]; full = snap(d); run(d, "delete", "--apply", d + "/a", "--keep", d + "/k"); run(d, "delete", "--apply", d + "/b", "--keep", d + "/k"); one, two_ = logs(d); body = open(one, "ab"); n = os.path.getsize(two_); u = back(d); ok(snap(d) == full and all(p.returncode == 0 for p in u), "two runs that know nothing of each other"); drop(d)
+    # 6. Attributes of the original that changed.
+    for size in (0, 5000):
+        d = new(); [(put(f"{d}/{q}/f", b"A" * size), os.setxattr(f"{d}/{q}/f", "user.x", b"1")) for q in ("keep", "copy")]; run(d, *a(d)); os.removexattr(d + "/keep/f", "user.x"); p = run(d, "undo", "--json"); ok(p.returncode == 1 and js(p)["original_changed"] == 1, f"lost attributes: {p.stdout}"); os.setxattr(d + "/keep/f", "user.x", b"1"); run(d, "undo"); ok(os.getxattr(d + "/copy/f", "user.x") == b"1", "attributes that are back"); drop(d)
+        d = new(); [put(f"{d}/{q}/f", b"A" * size) for q in ("keep", "copy")]; run(d, *a(d)); os.setxattr(d + "/keep/f", "user.x", b"1"); p = run(d, "undo", "--json"); ok(p.returncode == 0 and not os.listxattr(d + "/copy/f"), f"new attributes of the original: {p.stdout}"); drop(d)
+    # 7, 10. Ways around the checks.
+    d, full = two(); os.symlink(d + "/copy", d + "/way"); before = snap(d)
+    for w in ("/way/.", "/way/./", "/way//./."): p = run(d, "delete", "--apply", "--json", d + w, "--keep", d + "/keep"); ok(p.returncode == 2 and snap(d) == before, f"{w} as COPY: {p.stdout}")
+    p = run(d, *a(d), XDG_STATE_HOME=d + "/none/../copy/state"); ok(p.returncode == 2 and snap(d) == before, f"a state folder with ..: {p.stdout}"); drop(d)
+    # 8, 9, 28. What the preview says is what happens.
+    if os.getuid():
+        d = new(); [put(f"{d}/{q}/{f}", f.encode() * 999) for q in ("keep", "copy") for f in ("a", "ro/b", "ro/in/c")]; os.link(d + "/copy/a", d + "/copy/ro/a2"); os.link(d + "/keep/a", d + "/keep/ro/a2"); os.chmod(d + "/copy/ro", 0o555); j = js(run(d, "delete", "--partly", "--json", d + "/copy", "--keep", d + "/keep")); p = run(d, *a(d, "--partly")); i = js(p); ok(p.returncode == 0 and (i["files"], i["folders"], i["freed_bytes"]) == (j["files"], j["folders"], j["freeable_bytes"]) == (2, 0, 8192) and sorted(os.listdir(d + "/copy/ro")) == ["a2", "b", "in"], f"a read-only folder with --partly: {j} {p.stdout} {p.stderr}"); os.chmod(d + "/copy/ro", 0o755); drop(d)
+        d, full = two(); os.mkdir(d + "/par"); os.rename(d + "/copy", d + "/par/copy"); os.chmod(d + "/par", 0o300); p = run(d, "delete", "--apply", "--json", d + "/par/copy", "--keep", d + "/keep"); ok(js(p)["copies"][0]["goes"] == "all", f"a folder that can be written and not read: {p.stdout}"); ok(run(d, "undo").returncode == 0, "undo there"); drop(d)
+    d = new(); [put(f"{d}/{q}/{i}", b"%d" % i * 999) for q in ("copy", "copy/keep") for i in range(2)]; x = [js(run(d, "delete", *m, "--json", d + "/copy", "--keep", d + "/copy/keep"))["copies"][0]["goes"] for m in ([], ["--apply"])]; ok(x == ["part", "part"], f"an original in the copy goes {x}"); drop(d)
+    d = new(); [put(f"{d}/{q}/f") for q in ("keep", "copy")]; p = run(d, *a(d), RUN=f"echo x >> '{d}/copy/f'", **S); ok(js(p)["copies"][0]["goes"] == "nothing" and js(p)["undo"] is None, f"nothing went: {p.stdout}"); drop(d)
+    d = new(); put(d + "/keep/a"); put(d + "/copy/b", b"1"); ok("--partly" not in run(d, "delete", d + "/copy", "--keep", d + "/keep").stdout, "--partly wouldn't help"); drop(d)
+    # 13. A folder that appears while undo builds it.
+    d = new(); [put(f"{d}/{q}/sub/{i}", b"s%d" % i * 99) for q in ("keep", "copy") for i in range(2)]; [put(f"{d}/{q}/file{i}", b"%d" % i * 99) for q in ("keep", "copy") for i in range(4)]; [os.symlink("x", f"{d}/{q}/lnk{i}") for q in ("keep", "copy") for i in range(4)]; put(d + "/copy/stay", b"1"); run(d, *a(d, "--partly")); p = run(d, "undo", "--json", LD_PRELOAD=T + "/worst_moment.so", MODE="run", RUN=f"mkdir '{d}/copy/sub'"); j = js(p); ok(j["name_taken"] == 1 and j["links"] == 4 and j["restored"] == 6 and not temps(d), f"a folder that appears: {p.stdout} {p.stderr} {temps(d)}"); drop(d)
+    # 14, 27. A damaged head, and an undo that is killed.
+    for at in (0, 20, 25, 40):
+        for call, k in (("mkdirat", 3), ("renameat2", 3), ("linkat", 1), ("renameat2", 5)):
+            d, full = two(); run(d, *a(d)); L = logs(d)[0]; b = bytearray(open(L, "rb").read()); b[at] ^= 1; open(L, "wb").write(b); run(d, "undo", pre=("strace", "-f", "-o", "/dev/null", "-e", f"inject={call}:signal=SIGKILL:when={k}")); p = run(d, "undo", "--json"); ok(snap(d) == full and p.returncode == 1 and js(p)["name_taken"] == 0, f"head damaged at {at}, killed at {call} {k}: {p.stdout} {p.stderr}"); drop(d)
+    # 15. A delete after an undo that was killed.
+    for k in range(1, 12):
+        d, full = two(); run(d, *a(d)); run(d, "undo", pre=("strace", "-f", "-o", "/dev/null", "-e", f"inject=renameat2:signal=SIGKILL:when={k}")); run(d, *a(d)); u = back(d); ok(snap(d) == full and not logs(d), f"delete after an undo killed at {k}: {[p.stdout for p in u]} {[(q[len(d):], v, snap(d).get(q)) for q, v in full.items() if snap(d).get(q) != v]}"); drop(d)
+    # 19, 20.
+    d = new(); [put(f"{d}/{q}/f", b"A" * 5000, t) for q in ("keep", "copy")]; run(d, *a(d), pre=("strace", "-f", "-o", "/dev/null", "-e", "inject=unlinkat:signal=SIGKILL:when=1")); ok(len(temps(d)) == 1, "nothing was aside"); put(d + "/copy/f", b"A" * 5000, t); run(d, "undo"); ok(not temps(d) and os.path.exists(d + "/copy/f"), f"an equal file where one is aside: {temps(d)}"); drop(d)
+    for f in ("f1", "f2", "f1 f2"):
+        d = new(); put(d + "/keep/f1", t=t); os.link(d + "/keep/f1", d + "/keep/f2"); put(d + "/keep/other"); os.mkdir(d + "/copy"); os.link(d + "/keep/f1", d + "/copy/f"); run(d, *a(d)); [os.unlink(f"{d}/keep/{q}") for q in f.split()]; p = run(d, "undo", "--json"); ok(p.returncode == 0 and os.stat(d + "/copy/f").st_mtime_ns == t and (" " in f or os.path.samefile(d + "/copy/f", d + "/keep/f2" if f == "f1" else d + "/keep/f1")), f"without {f}: {p.stdout}"); drop(d)
+    # 21, 24, 25.
+    for mask in (0o400, 0o777): d, full = two(); run(d, *a(d)); p = sp.run([B, "undo", "--json"], env={**os.environ, "HOME": d + "-h", "XDG_STATE_HOME": d + "-s"}, capture_output=True, text=True, umask=mask); ok(p.returncode == 0 and snap(d) == full, f"undo with umask {mask:o}: {p.stdout} {p.stderr}"); drop(d)
+    d = new(); [put(f"{d}/{q}/s/f") for q in ("keep", "copy")]; p = run(d, *a(d), RUN=f"touch -d @10413792000 '{d}/copy/s'", **S); run(d, "undo"); ok(os.stat(d + "/copy/s").st_mtime != 9223372036, f"a date that bclones can't write: {p.stdout}"); drop(d)
+    for k in (1, 3):
+        d = new(); [put(f"{d}/{q}/{i}/f", b"%d" % i * 99) for q in ("keep", "copy") for i in range(9)]; [os.symlink("x", f"{d}/{q}/l{i}") for q in ("keep", "copy") for i in range(9)]; full = snap(d); run(d, *a(d)); p = run(d, "undo", "--json", pre=("strace", "-f", "-o", "/dev/null", "-e", f"inject=mkdirat:signal=SIGINT:when={k}")); ok(p.returncode == 1 and logs(d) and js(p)["left"] > 0, f"Ctrl-C at folder {k}: {p.stdout}"); run(d, "undo"); ok(snap(d) == full, "undo after Ctrl-C"); drop(d)
+    # 26. Many folders to clean up after, and many copies.
+    d = new(); [os.makedirs(f"{d}/{q}/{'x' * 90}/{i}") for q in ("keep", "copy") for i in range(6000)]; put(d + "/copy/stay", b"1"); full = snap(d, False); run(d, *a(d, "--partly")); os.makedirs(f"{d}/copy/{'x' * 90}", exist_ok=True); run(d, "undo", pre=("strace", "-f", "-o", "/dev/null", "-e", "inject=renameat2:signal=SIGKILL:when=1")); s = time.time(); p = run(d, "undo", "--json"); ok(time.time() - s < 6 and snap(d, False) == full, f"6,000 unfinished folders: {time.time() - s:.1f} s {p.stdout}"); drop(d)
 def large():
     d = new(); [put(f"{d}/keep/{i % 97}/{i}", b"%d" % (i % 30011) * 30) for i in range(60000)]; put(d + "/keep/big", os.urandom(40 << 20)); sp.run(["cp", "-a", d + "/keep", d + "/copy"], check=True); full = snap(d); t = time.time(); p = run(d, "delete", "--apply", "--json", d + "/copy", "--keep", d + "/keep"); ok(p.returncode == 0 and not os.path.exists(d + "/copy"), f"60,000 files: {p.stdout} {p.stderr}"); u = run(d, "undo", "--json"); ok(u.returncode == 0 and snap(d) == full, f"60,000 files back: {u.stdout}"); print(f"60,000 files there and back: {time.time() - t:.1f} s")
 try:
-    for f in ([globals()[n] for n in sys.argv[2:]] or [rules, trees, moments, killed, undo, audited, power, large]):
+    for f in ([globals()[n] for n in sys.argv[2:]] or [rules, trees, moments, killed, undo, audited, again, power, large]):
         t = time.time(); f(); print(f"{f.__name__}: {time.time() - t:.0f} s", file=sys.stderr)
     print(f"{total - fails} of {total} checks passed")
 finally: sp.run(["chmod", "-R", "u+rwX", T]); shutil.rmtree(T)

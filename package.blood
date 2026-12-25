@@ -7,7 +7,7 @@ Package {
     entry: "bclones.main"
     deps: [Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
     ffi: Ffi {
-        symbols: ["bclones_pass_on", "bclones_open_files", "bclones_xattrs_differ", "bclones_exchange", "bclones_rename_free", "bclones_copy_xattrs", "bclones_copy_owner", "bclones_catch_stop", "bclones_stopping", "bclones_sync", "bclones_sync_disk", "bclones_on_overlay", "bclones_has_start", "bclones_read_link", "bclones_make_link", "bclones_set_times", "bclones_set_owner", "bclones_set_folder_mode", "bclones_has_attrs", "bclones_is_view", "bclones_parent", "bclones_move_beside", "bclones_move_in", "bclones_remove_in", "bclones_remove", "bclones_make_folder", "bclones_join", "bclones_open", "bclones_link_at", "bclones_folder_trouble", "bclones_is_fixed", "bclones_can_give", "bclones_write_holes"]
+        symbols: ["bclones_pass_on", "bclones_open_files", "bclones_xattrs_differ", "bclones_exchange", "bclones_rename_free", "bclones_copy_xattrs", "bclones_copy_owner", "bclones_catch_stop", "bclones_stopping", "bclones_sync", "bclones_sync_disk", "bclones_on_overlay", "bclones_has_start", "bclones_read_link", "bclones_make_link", "bclones_set_times", "bclones_set_owner", "bclones_set_folder_mode", "bclones_attrs_of", "bclones_clear_xattrs", "bclones_can_change", "bclones_append", "bclones_is_view", "bclones_parent", "bclones_move_beside", "bclones_move_in", "bclones_remove_in", "bclones_remove", "bclones_make_folder", "bclones_join", "bclones_open", "bclones_link_at", "bclones_folder_trouble", "bclones_is_fixed", "bclones_can_give", "bclones_write_holes"]
         common: Link { c_sources: ["src/pass_on.c"] }
     }
 }

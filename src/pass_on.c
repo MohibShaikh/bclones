@@ -121,9 +121,27 @@ static void stop(int signal) { (void)signal; stopping = 1; }
 // From now on, Ctrl-C and the like only set a mark, so that work ends between two files.
 void bclones_catch_stop(void) {
     struct sigaction a = {.sa_handler = stop, .sa_flags = SA_RESTART};
+    // What is made under a temporary name gets its permissions later, and has to be ours until then.
+    umask(077);
     sigaction(SIGINT, &a, 0), sigaction(SIGTERM, &a, 0), sigaction(SIGHUP, &a, 0);
 }
 int32_t bclones_stopping(void) { return stopping; }
+
+// Appends to a log and waits for the disk. If that fails, the log is as it was. Returns an errno, or 0.
+int32_t bclones_append(int32_t fd, const char *data, size_t len) {
+    struct stat s;
+    if (fstat(fd, &s)) return errno;
+    int code = 0;
+    for (size_t at = 0; at < len && !code;) {
+        ssize_t n = write(fd, data + at, len - at);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) code = n ? errno : EIO;
+        else at += (size_t)n;
+    }
+    if (!code && fsync(fd)) code = errno;
+    if (code && !ftruncate(fd, s.st_size)) fsync(fd);
+    return code;
+}
 
 int32_t bclones_sync(int32_t fd) { return fsync(fd) ? errno : 0; }
 
@@ -166,6 +184,7 @@ int64_t bclones_read_link(int32_t dir, const char *name, size_t len, char *to, s
 
 // Opens the folder that `path` is in. Returns -errno if that fails, or if a link is in the way.
 static int parent_of(const char *path, const char **leaf) {
+    if (!strcmp(path, "/")) { *leaf = "."; int top = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC); return top < 0 ? -errno : top; }
     const char *cut = strrchr(path, '/');
     if (!cut || !cut[1]) return -EINVAL;
     *leaf = cut + 1;
@@ -307,12 +326,43 @@ int32_t bclones_folder_trouble(const char *path, size_t len) {
     return fixed ? 2 : found;
 }
 
-// Whether the open file has extended attributes, and whether it is marked as unchangeable.
-int32_t bclones_has_attrs(int32_t fd) {
-    char names[4096];
+// Whether something in the folder can get another name, or go.
+int32_t bclones_can_change(const char *path, size_t len) {
+    (void)len;
+    const char *leaf;
+    int d = parent_of(path, &leaf);
+    if (d < 0) return 0;
+    struct statx x;
+    int fine = !faccessat(d, leaf, W_OK | X_OK, AT_EACCESS) && !statx(d, leaf, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS, &x) && !(x.stx_attributes & (STATX_ATTR_IMMUTABLE | STATX_ATTR_APPEND));
+    close(d);
+    return fine;
+}
+
+// A number for the extended attributes of an open file, 0 if it has none. And whether it is marked as
+// unchangeable.
+uint64_t bclones_attrs_of(int32_t fd) {
+    char names[4096], value[4096];
     ssize_t n = flistxattr(fd, names, sizeof names);
     if (n < 0) return errno != ENOTSUP;
-    for (char *p = names; p < names + n; p += strlen(p) + 1) if (strcmp(p, "security.selinux")) return 1;
+    uint64_t all = 0;
+    for (char *p = names; p < names + n; p += strlen(p) + 1) {
+        if (!strcmp(p, "security.selinux")) continue;
+        ssize_t v = fgetxattr(fd, p, value, sizeof value);
+        uint64_t h = 14695981039346656037u ^ (uint64_t)v;
+        for (char *q = p; *q; q++) h = (h ^ (unsigned char)*q) * 1099511628211u;
+        for (ssize_t i = 0; i < v; i++) h = (h ^ (unsigned char)value[i]) * 1099511628211u;
+        // The order of the names means nothing.
+        all += h | 1;
+    }
+    return n && !all ? 1 : all;
+}
+// Takes away what a new file got from its folder, such as an access list. Returns an errno, or 0.
+int32_t bclones_clear_xattrs(int32_t fd) {
+    char names[4096];
+    ssize_t n = flistxattr(fd, names, sizeof names);
+    if (n < 0) return errno == ENOTSUP ? 0 : errno;
+    for (char *p = names; p < names + n; p += strlen(p) + 1)
+        if (strncmp(p, "security.", 9) && fremovexattr(fd, p)) return errno;
     return 0;
 }
 int32_t bclones_is_fixed(int32_t fd) {

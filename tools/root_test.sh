@@ -35,4 +35,8 @@ for what in f l d; do
   out=$(setpriv --reuid 1234 --regid 1234 --clear-groups env HOME=/s/u XDG_STATE_HOME=/s/u/s /b delete --apply --json copy --keep keep); echo "$out" | grep -q "other owner" && [ -L copy/$what -o -e copy/$what ] || fail "root's $what: $out"
   rm -rf copy/$what keep/$what
 done
+# Folders right below the root, on an overlay.
+mkdir /copy_root /keep_root; echo root > /keep_root/f; cp /keep_root/f /copy_root/f
+/b delete --apply /copy_root --keep /keep_root > /tmp/o; [ ! -e /copy_root ] && grep -q "overlay file system" /tmp/o || fail "a folder below the root: $(cat /tmp/o)"
+/b undo > /dev/null && [ "$(cat /copy_root/f)" = root ] || fail "undo below the root"
 [ $bad = 0 ] && echo "all checks passed"; exit $bad
