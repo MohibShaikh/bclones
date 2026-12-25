@@ -46,7 +46,7 @@ pub shareable extern service Sys {
     fn stopping() -> i32 = "bclones_stopping";
 }
 
-pub const SAVE_HELP: str = "bclones save: free disk space taken by equal package files\n\nusage: bclones save [--apply] [--json] [--top N] PATH...\n\n      --apply      do it. Without this, save only says what it could free\n      --json       one JSON object, also for errors\n      --top N      number of projects to list (default 10)\n      --cache      remember hashes. Bytes are compared before a change anyway\n  -t, --threads N  number of threads\n\nEqual files in node_modules folders, and in the site-packages of Python environments\nthat have a pyvenv.cfg beside lib, become hard links to one copy, after every byte is compared.\n\nLeft alone:\n  files with another owner, other permissions or other attributes\n  files that also have a name outside PATH, such as those in the store of pnpm, bun or uv\n  projects that patch packages, and repositories that keep package files in git\n  tool caches, build outputs such as .next, folders without write permission, and\n  folders on another file system\n  in site-packages, what Python's tools write in place: .pth files, _virtualenv.py\n  and the like\n\nKnow this:\n  An edit made in place to a shared file shows up in every project that shares it.\n  So does what a package writes into its own files while it runs.\n  That includes install scripts that rewrite files, and anything in a container that\n  can write to a mounted project. Don't share projects that shouldn't trust each other.\n  A shared file has one modification time and one set of permissions, so some files\n  get another date, and a chmod reaches all of them.\n  Python compiles a module anew when its date changed. Where it can't write the result,\n  as in an environment made read-only later, it does so at every start.\n  A program that has a file open while save replaces it goes on with the old one.\n\nCtrl-C stops it between two files. bclones undo takes back what was done.\n\nexit status: 0 done, 1 done in part or the answer was lost, 2 nothing done\n"
+pub const SAVE_HELP: str = "bclones save: free disk space taken by equal package files\n\nusage: bclones save [--apply] [--json] [--top N] PATH...\n\n      --apply      do it. Without this, save only says what it could free\n      --json       one JSON object, also for errors\n      --top N      number of projects to list (default 10)\n      --cache      remember hashes. Bytes are compared before a change anyway\n  -t, --threads N  number of threads\n\nEqual files in node_modules folders, and in the site-packages of Python environments\nthat have a pyvenv.cfg beside lib, become hard links to one copy, after every byte is compared.\n\nLeft alone:\n  files with another owner, other permissions or other attributes\n  files that also have a name outside PATH, such as those in the store of pnpm, bun or uv\n  projects that patch packages, and repositories that keep package files in git\n  tool caches, build outputs such as .next, folders without write permission, and\n  folders on another file system\n  in site-packages, what Python's tools write in place: .pth files, _virtualenv.py\n  and the like\n  environments with packages that Poetry installed, because it writes over files\n\nKnow this:\n  An edit made in place to a shared file shows up in every project that shares it.\n  So does what a package writes into its own files while it runs.\n  That includes install scripts that rewrite files, and anything in a container that\n  can write to a mounted project. Don't share projects that shouldn't trust each other.\n  A shared file has one modification time and one set of permissions, so some files\n  get another date, and a chmod reaches all of them.\n  Python compiles a module anew when its date changed. Where it can't write the result,\n  as in an environment made read-only later, it does so at every start.\n  A program that has a file open while save replaces it goes on with the old one.\n\nCtrl-C stops it between two files. bclones undo takes back what was done.\n\nexit status: 0 done, 1 done in part or the answer was lost, 2 nothing done\n"
 
 pub const UNDO_HELP: str = "bclones undo: take back the last save or delete\n\nusage: bclones undo [--json] [--forget]\n\n      --json     one JSON object, also for errors\n      --forget   put the log away, and leave everything as it is now\n\nAfter a save, files get their own copies again. After a delete, bclones makes the\ndeleted files again from the ones that you kept, if those still have the same content.\nRun it again to undo what was done before that. It needs the freed space to be free.\n\nexit status: 0 all back, 1 not all or the answer was lost, 2 nothing done\n"
 
@@ -698,7 +698,7 @@ priv fn push_json_stays(mut out: std.bytes.Bytes, p: Plan) {
 
 /// The words for a reason, for people and for JSON.
 priv fn reason(why: u8) -> str {
-    if why == TRACKED { "in git" } else if why == CACHE { "tool cache" } else if why == BUILT { "build output" } else { "patches packages" }
+    if why == TRACKED { "in git" } else if why == CACHE { "tool cache" } else if why == BUILT { "build output" } else if why == WRITES { "written in place" } else if why == WHOLE_PYTHON { "whole Python" } else { "patches packages" }
 }
 
 priv fn push_left(mut out: std.bytes.Bytes, left: Vec<Left>, top: u64) {
@@ -932,7 +932,8 @@ priv fn join_again(path: [u8], copy: [u8], e: Entry, temp: std.bytes.Bytes, mut 
 priv const OVER_QUOTA: i32 = 122i32
 
 /// What undo did, in numbers of names.
-priv struct Tally { done: u64, other: u64, moved: u64, edited: u64, left: u64, full: bool, warnings: std.bytes.Bytes, disks: Vec<u64>, places: Vec<std.bytes.Bytes> }
+/// `away` and `gone`: the inodes that names had which aren't there, or are something else now.
+priv struct Tally { away: Vec<u64> = [], gone: Vec<u64> = [], done: u64, other: u64, moved: u64, edited: u64, left: u64, full: bool, warnings: std.bytes.Bytes, disks: Vec<u64>, places: Vec<std.bytes.Bytes> }
 
 /// Notes a disk that has to be flushed at the end, by a name on it.
 priv fn Tally.back(mut t: Tally, path: [u8], mut m: Buffers) needs { std.os.Libc } {
@@ -970,6 +971,7 @@ priv fn undo_some(b: [u8], l: Log, from: u64, to: u64, dir: str, file: str, olde
             match now(path, e, mut m) {
                 Now.Other => {
                     t.other += 1u64
+                    t.gone.push(e.keep_ino)
                     // The only one left of those that shared: it needs no copy, but its own date.
                     if (try { lstat(path, mut m.stx)?; m.stx.ino == e.keep_ino && m.stx.nlink == 1u32 && stx_mtime(m.stx) == e.keep_mtime } catch { _ => false }) {
                         let (s, ns) = split_time(e.mtime)
@@ -978,7 +980,7 @@ priv fn undo_some(b: [u8], l: Log, from: u64, to: u64, dir: str, file: str, olde
                     }
                     if e.copy != 0u64 && have is .None && (try { lstat(path, mut m.stx)?; m.stx.ino == e.copy } catch { _ => false }) { have = .Some(e.first + k) }
                 },
-                Now.Moved => t.moved += 1u64,
+                Now.Moved => { t.moved += 1u64; t.away.push(e.keep_ino) },
                 Now.Unknown { code } => t.fault("can't look at", path, code),
                 Now.Shared => { if first is .None { first = .Some(k) }; shared.push(i); shared_of.push(k) },
             }
@@ -1040,19 +1042,30 @@ priv fn undo_some(b: [u8], l: Log, from: u64, to: u64, dir: str, file: str, olde
 
 priv fn Entry.keep_of(e: Entry, b: [u8]) -> [u8] { b[e.keep.off..(e.keep.off + e.keep.len)] }
 
-/// Names that nobody can explain: the file that stayed has more of them than before the save.
-priv fn strays(b: [u8], l: Log, mut m: Buffers) -> u64 needs { std.os.Libc } {
-    let n: u64 = 0u64
-    let seen: Set<u64> = Set.new()
+/// What became of the files that stayed, once all names in the log had their turn. `moved`: names
+/// that may still share, because the file has more names than before the save, or because a project
+/// isn't where it was and neither is the file. `lost`: names whose place has something else, while
+/// the file that they shared is nowhere. After an ordinary update of all projects that is so too.
+priv fn account(b: [u8], l: Log, away: Vec<u64>, other: Vec<u64>, mut m: Buffers) -> (u64, u64) needs { std.os.Libc } {
+    let links: Map<u64, u64> = Map.new()
     for i in 0..l.entries.len() {
         let e: Entry = l.entries[i]
-        if !seen.insert(e.keep_ino) { continue }
-        let there: bool = try { lstat(e.keep_of(b), mut m.stx)?; m.stx.ino == e.keep_ino } catch { _ => false }
-        // If it isn't where it was, a name in the log may still lead to it.
-        for k in 0..e.count { if !there { there = try { lstat(name_of(b, l, e.first + k), mut m.stx)?; m.stx.ino == e.keep_ino && l.entry(i, k).keep_ino == e.keep_ino } catch { _ => false } } }
-        if there && m.stx.nlink.to_u64() > e.keep_links { n += m.stx.nlink.to_u64() - e.keep_links }
+        for k in 0..(e.count + 1u64) {
+            let path: [u8] = if k == e.count { e.keep_of(b) } else { name_of(b, l, e.first + k) }
+            let ino: u64 = if k == e.count { e.keep_ino } else { l.entry(i, k).keep_ino }
+            if links.lookup(ino) is .None && (try { lstat(path, mut m.stx)?; m.stx.ino == ino } catch { _ => false }) { links.insert(ino, m.stx.nlink.to_u64()) }
+        }
     }
-    n
+    let (moved, lost) = (0u64, 0u64)
+    let seen: Set<u64> = Set.new()
+    for e in l.entries {
+        let now: u64 = links.lookup(e.keep_ino) ?? 0u64
+        if seen.insert(e.keep_ino) && now > e.keep_links { moved += now - e.keep_links }
+    }
+    // A file that is still there and has no names too many settles it for all that had its inode.
+    for ino in away { if links.lookup(ino) is .None { moved += 1u64 } }
+    for ino in other { if links.lookup(ino) is .None { lost += 1u64 } }
+    (moved, lost)
 }
 
 /// Appends to a log that exists, and closes it.
@@ -1174,7 +1187,15 @@ pub fn undo_main(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.sys.E
     }
     if show { std.os.write_stderr("\r                         \r") }
     // Shared files that lost their place: moved, or linked by somebody else.
-    if t.left == 0u64 && t.moved == 0u64 { t.moved = strays(b, log, mut m) }
+    let lost: u64 = 0u64
+    if t.left == 0u64 {
+        let n: u64 = t.moved
+        let (a, c) = account(b, log, t.away, t.gone, mut m)
+        t.moved = a
+        lost = c
+        // Of a project that was deleted.
+        if a < n { t.other += n - a }
+    }
     let _ = print_some(t.warnings.view_of())
     let done: u64 = t.done
     let other: u64 = t.other
@@ -1187,15 +1208,17 @@ pub fn undo_main(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.sys.E
     // The names have to be on the disk before the log goes.
     let settled: bool = true
     for i in 0..t.places.len() { let c: i32 = Sys.sync_disk(t.places[i].view_of()); if c != 0i32 && c != std.os.ENOENT { settled = false } }
-    if complete && settled { std.os.unlink_quiet(name) }
+    if complete && settled && lost == 0u64 { std.os.unlink_quiet(name) }
+    else if complete && settled { try { std.sys.Fs.rename(name, away)? } catch { _ => () } }
     else if complete { complete = false }
     // All that this log can tell is done. It is put away, so that older ones get their turn.
     else if left == 0u64 && moved == 0u64 { try { std.sys.Fs.rename(name, away)? } catch { _ => () } }
-    if json { out.push_str("{\"restored\":$done,\"still_shared\":$left,\"moved\":$moved,\"not_shared_any_more\":$other,\"edited_while_shared\":$edited,\"log_whole\":$whole,\"complete\":$complete,\"earlier_saves\":${all.len()}}\n") }
+    if json { out.push_str("{\"restored\":$done,\"still_shared\":$left,\"moved\":$moved,\"not_shared_any_more\":$other,\"not_found\":$lost,\"edited_while_shared\":$edited,\"log_whole\":$whole,\"complete\":$complete,\"earlier_saves\":${all.len()}}\n") }
     else {
         push_commas(mut out, done)
         out.push_str(" files have their own copy again.\n")
         if other > 0u64 { push_commas(mut out, other); out.push_str(" weren't shared any more, and stay as they are.\n") }
+        if lost > 0u64 { out.push_str("Of those, "); push_commas(mut out, lost); out.push_str(" shared a file that isn't there any more. After an update of all projects that is normal. But if\nyou renamed their folders and made new ones, the renamed ones may still share. The log is now\n$away\n") }
         if edited > 0u64 { push_commas(mut out, edited); out.push_str(" were edited while shared. Each copy has the edited text.\n") }
         if left > 0u64 { push_commas(mut out, left); out.push_str(if full { " still share, because the disk is full. Make room and run bclones undo again.\n" } else if Sys.stopping() != 0i32 { " still share, because undo was stopped. Run bclones undo again to go on.\n" } else { " still share after an error. Fix the cause and run bclones undo again.\n" }) }
         if moved > 0u64 { push_commas(mut out, moved); out.push_str(" aren't where the save left them, and may still share. If you moved or renamed a project,\nmove it back and run bclones undo again. If you deleted it, or linked files yourself, run:\nbclones undo --forget\n") }

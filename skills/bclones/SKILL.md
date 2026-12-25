@@ -16,6 +16,7 @@ Tell the user `freeable_bytes`, the top `projects`, and `left_alone` if there is
 It never prompts, so the question is yours to ask. Tell the user before:
 
 - Equal files become hard links. A write in place to one of them shows up in every project that shares it.
+- Poetry writes over files in place. `save` leaves its environments alone, but nobody should run `poetry install` later in an environment that shares.
 - Dev servers and installs in these projects should be stopped first.
 - Projects that run in containers, or that shouldn't trust each other, don't belong in one save.
 - Python packages that write into their own files while they run would change them for every environment that shares them.
@@ -30,6 +31,7 @@ Take back the last run, a save or a delete:
 It worked if `complete` is true. If not, after a save:
 
 - `still_shared`: not restored. The disk may be full. Make room and run it again.
+- `not_found`: names that were replaced, while the file they shared is gone too. Normal after an update of all projects. If the user renamed the folders instead, the renamed ones may still share. The log is kept.
 - `moved`: files that aren't where the save left them, and may still share. Ask the user whether they moved, renamed or deleted a project, or linked files themselves. After a move, move it back and run undo again. Else `bclones undo --forget` puts the log away, if they agree.
 - `log_whole` is false: the save was cut off, so files that the log doesn't list may still share. The log is kept.
 

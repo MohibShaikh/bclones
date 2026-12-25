@@ -11,7 +11,7 @@ run cache python3 tools/cache_test.py /tmp/b 2 &
 run waste python3 tools/waste_test.py /tmp/b &
 run folders python3 tools/folders_test.py /tmp/b 100 &
 run delete env ROUNDS=100 python3 tools/delete_test.py /tmp/b rules trees undo large &
-run save python3 tools/save_test.py /tmp/b rules stores left_alone python python_audited undo answers &
+run save python3 tools/save_test.py /tmp/b rules stores left_alone python python_audited python_again undo answers &
 wait
 run compare python3 tools/compare.py /tmp/b /f/fclones /usr/share/doc &
 run ignore python3 tools/ignore_test.py /tmp/b /f/fclones 1000 &

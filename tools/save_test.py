@@ -93,6 +93,39 @@ def python_audited():
     d = new(); x, y = both(d, "k/a.py"); S = f"{d}/b/.venv/{SP}"; os.symlink(f"{d}/a/.venv/{SP}/k", S + "/other"); put(f"{d}/py/{SP}/pip/x"); os.symlink(f"{d}/py/{SP}/pip", S + "/whole"); os.symlink("lib", d + "/a/.venv/lib64"); os.symlink("../../../lib64/python3.13/site-packages/k", f"{d}/a/.venv/{SP}/self"); os.makedirs(d + "/c/.venv/lib/python3.13"); put(d + "/c/.venv/pyvenv.cfg", b""); os.symlink(f"{d}/a/.venv/{SP}", f"{d}/c/.venv/{SP}"); j = js(run(d, "waste", "--json", d)); ok(j["used_by_others"] == [{"path": d + "/a", "by": d + "/b"}, {"path": d + "/a", "by": d + "/c"}], f"links between environments: {j['used_by_others']}")
     d = new(); both(d, "k/a.pth"); both(d, "k/a.py"); w, j = js(run(d, "waste", "--json", d)), js(run(d, "save", "--json", d)); ok(w["wasted_bytes"] == j["freeable_bytes"] + sum(j["copies_that_stay"].values()), f"waste and save disagree: {w} {j}"); put(d + "/a/pyproject.toml", b""); ok("hint" in js(run(d, "save", "--json", d + "/a")), "no hint for one Python project")
     d = new(); x, y = pair(d); os.chmod(y, 0o600); ok("has to stay" in run(d, "save", "--apply", d).stdout, "apply doesn't say what stays")
+def python_again():
+    """Findings of the second audit of Python environments."""
+    SP = "lib/python3.13/site-packages"; save = lambda d, *a: js(run(d, "save", "--apply", "--json", *(a or [d]))); G = lambda q, *a: sp.run(["git", "-C", q, *a], check=True, capture_output=True, env={**os.environ, "HOME": T, "GIT_CONFIG_NOSYSTEM": "1"})
+    def env(p, k="k/x.py", by=None, data=SAME): put(p + "/pyvenv.cfg", b"home"); by and put(f"{p}/{SP}/k-1.dist-info/INSTALLER", by); return put(f"{p}/{SP}/{k}", data)
+    why = lambda j: {l["why"] for l in j["left_alone"]}
+    # 1. Who installed it.
+    for by, fine in ((b"pip\n", True), (b"uv", True), (b"pdm", True), (b"Poetry 2.5.3", False), (b"installer", False)):
+        d = new(); x, y = env(d + "/a/.venv", by=by), env(d + "/b/.venv", by=by); j = save(d); ok(shared(x, y) == fine and why(j) == (set() if fine else {"written in place"}), f"installed by {by}: {j}")
+        d = new(); x, y = env(d + "/a/.venv", by=by), env(d + "/b/.venv", by=by); save(d, os.path.dirname(x), d + "/b"); ok(shared(x, y) == fine, f"installed by {by}, named directly")
+    # 2. Folders that were renamed and made anew, updates, and projects that were deleted.
+    d = new(); fs = [env(f"{d}/{p}/.venv") for p in "ab"]; save(d); [os.rename(os.path.dirname(f), os.path.dirname(f) + ".orig") for f in fs]; p = run(d, "undo", "--json"); ok(js(p)["not_found"] == 1 and not logs(d) and glob.glob(d + "-s/bclones/kept-undo-*"), f"renamed inside: {p.stdout}")
+    d = new(); fs = [env(f"{d}/{p}/.venv") for p in "abc"]; save(d); shutil.rmtree(d + "/b"); p = run(d, "undo", "--json"); ok(p.returncode == 0 and js(p)["complete"] and js(p)["moved"] == 0 and not logs(d) and not shared(fs[0], fs[2]), f"a deleted project: {p.stdout}")
+    d = new(); fs = [env(f"{d}/{p}/.venv") for p in "ab"]; save(d); os.rename(d + "/b", d + "/b2"); p = run(d, "undo", "--json"); ok(p.returncode == 1 and js(p)["moved"] == 1 and logs(d), f"a renamed project: {p.stdout}"); os.rename(d + "/b2", d + "/b"); ok(run(d, "undo").returncode == 0 and not shared(*fs), "undo after renaming back")
+    # 3. Patched packages further in.
+    P = b'{"scripts":{"postinstall":"patch-package"}}'
+    for at, arg in (("app/web", ""), ("app", ""), ("app/web", f"/a/.venv/{SP}/app/web/node_modules"), ("app", f"/a/.venv/{SP}/app/node_modules/k")):
+        d = new(); env(d + "/a/.venv"); x = put(f"{d}/a/.venv/{SP}/{at}/node_modules/k/i.js", b"js" * 999); y = put(d + "/c/node_modules/k/i.js", b"js" * 999); put(f"{d}/a/.venv/{SP}/app/package.json", P); j = save(d, d + arg, d + "/c"); ok(not shared(x, y) and "patches packages" in why(j), f"patched in {at}, given {arg}: {j}")
+    d = new(); x = env(d + "/node_modules/t/venv", "app/node_modules/k/i.js"); put(f"{d}/node_modules/t/venv/{SP}/app/package.json", P); y = put(d + "/c/node_modules/k/i.js"); save(d); ok(not shared(x, y), "patched in an environment in node_modules")
+    # 4, 5. Caches with a tag, and whole Pythons.
+    d = new(); x, y = env(d + "/a/.venv"), env(d + "/uv/archive/1"); put(d + "/uv/CACHEDIR.TAG", b"x"); put(d + "/a/.venv/CACHEDIR.TAG", b"x"); z = env(d + "/b/.venv"); save(d); ok(not shared(x, y) and shared(x, z), "a cache with a tag"); j = save(d, d + "/a", d + "/uv/archive"); ok(os.stat(y).st_nlink == 1 and "tool cache" in why(j), f"a cache with a tag, named further in: {j}")
+    d = new(); fs = [put(f"{d}/{p}/{SP}/w/node_modules/npm/i.js") for p in ("v/3.13", "conda")]; save(d); save(d, *(os.path.dirname(f) for f in fs)); j = save(d, d + "/v/3.13", f"{d}/conda/{SP}/w"); ok(not shared(*fs) and why(j) == {"whole Python"}, f"packages of a whole Python: {j}")
+    # 6. Who uses what.
+    d = new(); env(d + "/main/.venv"); env(d + "/z/.venv"); os.mkdir(d + "/wt"); os.symlink("../main/.venv", d + "/wt/.venv"); u = js(run(d, "waste", "--json", d))["used_by_others"]; ok(u == [{"path": d + "/main", "by": d + "/wt"}], f"an environment that is a link: {u}")
+    d = new(); x = env(d + "/env/.venv"); env(d + "/b/.venv", "own.py", data=b"1"); env(d + "/app/.venv"); os.symlink(os.path.dirname(x), f"{d}/b/.venv/{SP}/k"); w = js(run(d, "waste", "--json", d)); ok(w["used_by_others"] == [{"path": d + "/env", "by": d + "/b"}] and w["projects"][0]["path"] in (d + "/env", d + "/app"), f"a project called env: {w}")
+    # 8. What git tracks.
+    for what, f, tracked in (("a folder called site-packages", "tests/site-packages/x.py", False), ("a longer name", "docs/my-site-packages/x.md", False), ("a name in node_modules", "sub/node_modules/x.js", True), ("the environment", f".venv/{SP}/k/x.py", True)):
+        for version in ("2", "4"):
+            for form in ("sha1", "sha256"):
+                d = new(); x, y = env(d + "/a/.venv"), env(d + "/b/.venv"); put(f"{d}/a/{f}"); [put(f"{d}/a/src/{'n' * k}.py", b"1") for k in range(1, 20)]; G(d + "/a", "init", "--object-format=" + form); G(d + "/a", "config", "core.untrackedCache", "true"); G(d + "/a", "add", "-f", f, "src"); G(d + "/a", "update-index", "--index-version", version); G(d + "/a", "status"); G(d + "/a", "status"); save(d); ok(shared(x, y) != tracked, f"git with {what}, index {version}, {form}")
+    d = new(); x, y = env(d + "/a/.venv"), env(d + "/b/.venv"); [put(f"{d}/a/{p}/f", p.encode()) for p in ("src", "other/deep")]; G(d + "/a", "init"); G(d + "/a", "add", "-Af"); G(d + "/a", "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "x"); G(d + "/a", "sparse-checkout", "init", "--cone", "--sparse-index"); G(d + "/a", "sparse-checkout", "set", "src"); os.path.exists(x) or put(x); save(d); ok(not shared(x, y), "a sparse index")
+    # 10.
+    if os.getuid(): d = new(); x, y = env(d + "/a/.venv"), env(d + "/b/.venv"); [os.chmod(os.path.dirname(f), 0o575) for f in (x, y)]; p = run(d, "save", "--apply", "--json", d); ok(p.returncode == 0 and js(p)["files"] == 0, f"a folder that only its group can write: {p.stdout} {p.stderr}"); [os.chmod(os.path.dirname(f), 0o755) for f in (x, y)]
+    d = new(); x = env(d + "/a/.venv"); y = env(d + "/a/.next/standalone/.venv"); j = js(run(d, "save", "--json", d, d + "/a", d + "/a/.next")); ok(len({l["path"] for l in j["left_alone"]}) == j["left_alone_count"], f"left alone twice: {j}")
 def moments():
     for i in (0, 1):
         d = new(); p = pair(d); run(d, "save", "--apply", d, LD_PRELOAD=T + "/worst_moment.so", MODE="keep", KEEP=p[i]); ok(open(p[1 - i], "rb").read() == SAME, "an edit of the kept file reached the other project")
@@ -210,7 +243,7 @@ def busy():
 def many():
     d = new(); os.makedirs(d + "/a/node_modules"); [put(f"{d}/{'ab'[i % 2]}/node_modules/{i // 1000}/{i}", b"x") for i in range(130000)]; j = js(run(d, "save", "--apply", "--json", d)); ok(j.get("errors") == 0 and 1 < len({os.stat(p).st_ino for p in glob.glob(d + "/*/node_modules/*/*")}) < 5, f"130,000 equal files: {j.get('errors')} errors")
 try:
-    for f in ([globals()[n] for n in sys.argv[2:]] or [rules, stores, left_alone, python, python_audited, moments, power, second, killed, interrupted, damaged, undo, answers, busy, many]):
+    for f in ([globals()[n] for n in sys.argv[2:]] or [rules, stores, left_alone, python, python_audited, python_again, moments, power, second, killed, interrupted, damaged, undo, answers, busy, many]):
         t = time.time(); f(); print(f"{f.__name__}: {time.time() - t:.0f} s", file=sys.stderr)
     print(f"{total - fails} of {total} checks passed")
 finally: sp.run(["chmod", "-R", "u+rwX", T]); shutil.rmtree(T)

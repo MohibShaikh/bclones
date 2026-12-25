@@ -139,7 +139,7 @@ pub fn owner_of(path: [u8]) -> [u8] {
     let p: [u8] = path[0u64..n]
     if n < path.len && path[n + 1u64] == 's' {
         p = above(above(p))
-        while environment_name(last_part(p)) { p = above(p) }
+        if environment_name(last_part(p)) { p = above(p) }
     }
     p = p[0u64..before_build(p)]
     if p.len == 0u64 { path[0u64..1u64] } else { p }
@@ -261,6 +261,32 @@ priv fn between(path: [u8], before: u64, names: Vec<str>) -> bool needs { std.os
     false
 }
 
+/// Why nothing at `path` can be shared, from what is in the folders that lead to it: a cache, a whole
+/// Python, an installer that writes in place, or a project in Python's packages that patches its own.
+priv fn on_the_way(path: [u8]) -> u8 needs { std.sys.Fs, std.os.Libc } {
+    let stx: std.os.StatxBuf = std.os.zero_statx()
+    let f: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = path.len
+    while n > 1u64 {
+        let dir: [u8] = path[0u64..n]
+        join_into(mut f, dir, b"CACHEDIR.TAG")
+        if (try { lstat(f.view_of(), mut stx)?; true } catch { std.os.Errno { .. } => false }) {
+            join_into(mut f, dir, b"pyvenv.cfg")
+            if !(try { lstat(f.view_of(), mut stx)?; true } catch { std.os.Errno { .. } => false }) { return CACHE }
+        }
+        if whole_python(above(dir), last_part(dir)) { return WHOLE_PYTHON }
+        if is_modules_of_python(dir) {
+            if std.bytes.eq(last_part(dir), b"site-packages") {
+                let names: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(std.bytes.to_str(dir)?)? } catch { _ => [] }
+                for e in names { if writes_in_place(dir, e.name) { return WRITES } }
+            }
+            if patches_packages(dir) { return PATCHED }
+        }
+        n = above(dir).len
+    }
+    FREE
+}
+
 /// The same that `scan_dir` looks for on its way down.
 priv fn inner_repository(path: [u8], before: u64) -> bool needs { std.os.Libc } { between(path, before, [".git"]) }
 priv fn inner_cache(path: [u8], before: u64) -> bool needs { std.os.Libc } { between(path, before, [".yarn-metadata.json", ".yarn-tarball.tgz"]) }
@@ -376,10 +402,11 @@ pub fn look(o: WasteOptions, share: bool) -> Result<Looked, str>
             let why: u8 = if share { why_above(p.view_range(0u64, before)) } else { FREE }
             if share && inside && (in_cache(p.view_range(before, n)) || inner_cache(p.view_of(), before)) { why = CACHE }
             if share && why == FREE && inside && inner_repository(p.view_of(), before) { why = TRACKED }
+            if share && why == FREE { why = on_the_way(p.view_of()) }
             if share && why == FREE && in_store(p.view_range(0u64, before)) { why = CACHE }
             if share && why == FREE && before_build(p.view_range(0u64, before)) < before { why = BUILT }
             if o.paths.len() == 1u64 { single = is_project(p.view_of()) }
-            if inside && why != FREE { left.push(Left { path: p, why }); continue }
+            if (inside || why == WHOLE_PYTHON || why == CACHE) && why != FREE { left.push(Left { path: p, why }); continue }
             jobs.push(Job { path: p, base: n, depth: 0u32, root: i.to_u32(), dev: stx_dev(stx), pkg: if inside { INSIDE } else { OUTSIDE }, why, mount })
         } catch { std.os.Errno { code } => warn(mut w, "can't read the folder", raw, code) }
         if w.len() > 0u64 { return .Err((try { std.bytes.to_str(w.view_range(9u64, w.len() - 1u64))? } catch { _ => "can't read a folder" })) }
@@ -397,7 +424,11 @@ pub fn look(o: WasteOptions, share: bool) -> Result<Looked, str>
         warnings.push_bytes(outs[i].warnings.view_of())
         for k in 0..outs[i].left.len() { left.push(Left { path: outs[i].left[k].path.clone(), why: outs[i].left[k].why }) }
     }
-    .Ok(Looked { outs, files, found, left, warnings, threads: io_threads, uses: settle_uses(move uses), single })
+    // Paths that overlap find the same folder twice.
+    let once: Set<Vec<u8>> = Set.new()
+    let kept: Vec<Left> = []
+    for l in move left { if once.insert(l.path.view_of().to_vec()) { kept.push(move l) } }
+    .Ok(Looked { outs, files, found, left: kept, warnings, threads: io_threads, uses: settle_uses(move uses), single })
 }
 
 pub fn waste_main(args: Vec<std.bytes.Bytes>) -> u8

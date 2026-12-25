@@ -94,6 +94,8 @@ pub const PATCHED: u8 = 1u8
 pub const TRACKED: u8 = 2u8
 pub const CACHE: u8 = 3u8
 pub const BUILT: u8 = 4u8
+pub const WRITES: u8 = 5u8
+pub const WHOLE_PYTHON: u8 = 6u8
 
 /// With `ScanCfg.packages`: where a folder is, seen from a folder of packages.
 pub const OUTSIDE: u8 = 0u8
@@ -196,6 +198,16 @@ pub fn link_target(dir: [u8], to: [u8]) -> std.bytes.Bytes {
 /// Notes the link `name` in folder `dir` if it leads into the packages of a project that `dir` isn't in.
 priv fn note_use(mut out: ScanOut, dir: [u8], name: [u8], to: [u8]) needs { std.os.Libc } {
     let t: std.bytes.Bytes = link_target(dir, to)
+    if environment_name(name) {
+        // A whole environment that is somewhere else.
+        let f: std.bytes.Bytes = std.bytes.Bytes.new()
+        join_into(mut f, t.view_of(), b"pyvenv.cfg")
+        let stx: std.os.StatxBuf = std.os.zero_statx()
+        if !(try { lstat(f.view_of(), mut stx)?; true } catch { _ => false }) { return }
+        let of: [u8] = if environment_name(last_part(t.view_of())) { above(t.view_of()) } else { t.view_of() }
+        if !std.bytes.eq(of, dir) { out.uses.push(Use { by: copy_bytes(dir), of: copy_bytes(of) }) }
+        return
+    }
     let n: u64 = project_len(t.view_of())
     if n == t.len() || n == 0u64 { return }
     // A whole Python is nobody's project.
@@ -217,9 +229,15 @@ priv fn note_use(mut out: ScanOut, dir: [u8], name: [u8], to: [u8]) needs { std.
 priv fn is_modules(path: [u8]) -> bool { package_folder(path[split_leaf(path).0..path.len]) }
 
 /// Whether `path` is in Python's packages, and not in a `node_modules` in there.
-priv fn is_modules_of_python(path: [u8]) -> bool {
-    let n: u64 = project_len(path)
-    n < path.len && path[n + 1u64] == 's' && !has_text(path[n..path.len], "/node_modules/")
+pub fn is_modules_of_python(path: [u8]) -> bool {
+    let python: bool = false
+    let at: u64 = 0u64
+    while at < path.len {
+        let e: u64 = std.num.min(std.bytes.find_byte(path, at, path.len, '/'), path.len)
+        if packages_at(path, at, e) { python = path[at] == 's' }
+        at = e + 1u64
+    }
+    python
 }
 
 /// Folders where npm, Yarn, bun, pnpm and others keep what they install from.
@@ -228,8 +246,20 @@ pub fn store_name(name: [u8]) -> bool { std.bytes.eq(name, b".cache") || std.byt
 /// Files in `site-packages` that Python's tools write in place.
 priv fn python_list(name: [u8]) -> bool { let n: u64 = name.len; std.bytes.eq(name, b"_virtualenv.py") || std.bytes.eq(name, b"sitecustomize.py") || std.bytes.eq(name, b"usercustomize.py") || (n > 4u64 && std.bytes.eq(name[(n - 4u64)..n], b".pth")) || (n > 9u64 && std.bytes.eq(name[(n - 9u64)..n], b".egg-link")) }
 
-/// Whether the names of an index of git lead into a folder of packages.
-priv fn names_packages(b: [u8]) -> bool { has_text(b, "node_modules/") || has_text(b, "site-packages/") }
+/// Whether the entry `name` in the `site-packages` folder `dir` says that a tool put the package
+/// there that may write over files in place. Poetry does. pip, uv and PDM replace them.
+pub fn writes_in_place(dir: [u8], name: [u8]) -> bool needs { std.os.Libc } {
+    if name.len < 11u64 || !std.bytes.eq(name[(name.len - 10u64)..name.len], b".dist-info") { return false }
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    join_into(mut p, dir, name)
+    p.push_str("/INSTALLER")
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    let here: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer { let _ = std.os.DirFd.into_raw(move here) }
+    if read_file_at(here, p.view_of(), mut text) != 0i32 { return false }
+    let who: [u8] = text.view_range(0u64, trimmed(text.view_of()))
+    who.len > 0u64 && !std.bytes.eq(who, b"pip") && !std.bytes.eq(who, b"uv") && !std.bytes.eq(who, b"pdm")
+}
 
 /// Whether the project in `dir` changes its installed packages: with a `patches` folder, Yarn's
 /// `.yarn/patches`, or a patch tool named in its manifest. Such edits can happen in place.
@@ -301,38 +331,56 @@ pub fn tracks_packages(dir: [u8]) -> bool needs { std.os.Libc, Sys } {
     // Part of the names may be in another file.
     git.push_byte(0u8)
     if Sys.has_start(git.view_of(), b"sharedindex.\x00") != 0i32 { return true }
-    if text.len() > 12u64 && text.byte(7u64) == 4u8 { names_packages(text.view_of()) || index_v4_tracks(text.view_of()) } else { names_packages(text.view_of()) }
+    index_tracks(text.view_of(), 20u64) ?? (index_tracks(text.view_of(), 32u64) ?? true)
 }
 
-/// Version 4 of the index writes only the end of a name that starts like the one before. True also
-/// when it can't be understood.
-priv fn index_v4_tracks(b: [u8]) -> bool {
-    let count: u64 = (b[8u64].to_u64() << 24u64) | (b[9u64].to_u64() << 16u64) | (b[10u64].to_u64() << 8u64) | b[11u64].to_u64()
+priv fn load_u32_be(b: [u8], at: u64) -> u64 { (b[at].to_u64() << 24u64) | (b[at + 1u64].to_u64() << 16u64) | (b[at + 2u64].to_u64() << 8u64) | b[at + 3u64].to_u64() }
+
+/// Whether an index of git, with hashes of `hash` bytes, has a file in a folder of packages. Nothing
+/// if it can't be understood. True if it has whole folders as one entry, which may hold anything.
+priv fn index_tracks(b: [u8], hash: u64) -> Option<bool> {
+    if b.len < 12u64 + hash || !std.bytes.eq(b[0u64..4u64], b"DIRC") { return .None }
+    let version: u64 = load_u32_be(b, 4u64)
+    if version < 2u64 || version > 4u64 { return .None }
     let name: std.bytes.Bytes = std.bytes.Bytes.new()
+    name.push_byte('/')
     let at: u64 = 12u64
-    for _ in 0..count {
-        // Forty bytes of times and numbers, a hash of twenty, and flags, which may go on.
-        if at + 65u64 > b.len { return true }
-        let more: bool = (b[at + 60u64] & 0x40u8) != 0u8
-        at += if more { 64u64 } else { 62u64 }
-        // How much of the last name goes away, in git's own way of writing numbers.
-        let c: u8 = b[at]
-        at += 1u64
-        let drop: u64 = (c & 0x7Fu8).to_u64()
-        while (c & 0x80u8) != 0u8 {
-            if at >= b.len || drop > 100_000u64 { return true }
-            c = b[at]
+    let tracks: bool = false
+    for _ in 0..load_u32_be(b, 8u64) {
+        // Forty bytes of times and numbers, the hash, and flags, which may go on.
+        let from: u64 = at
+        if at + 45u64 + hash > b.len { return .None }
+        let kind: u8 = b[at + 26u64] >> 4u8
+        if b[at + 24u64] != 0u8 || b[at + 25u64] != 0u8 || (kind != 8u8 && kind != 10u8 && kind != 14u8 && kind != 4u8) { return .None }
+        if kind == 4u8 { tracks = true }
+        at += 42u64 + hash
+        if (b[at - 2u64] & 0x40u8) != 0u8 { if version < 3u64 { return .None }; at += 2u64 }
+        if version == 4u64 {
+            // Only the end of a name that starts like the one before. How much of that goes away is
+            // in git's own way of writing numbers.
+            let c: u8 = b[at]
             at += 1u64
-            drop = ((drop + 1u64) << 7u64) | (c & 0x7Fu8).to_u64()
-        }
+            let drop: u64 = (c & 0x7Fu8).to_u64()
+            while (c & 0x80u8) != 0u8 {
+                if at >= b.len || drop > 100_000u64 { return .None }
+                c = b[at]
+                at += 1u64
+                drop = ((drop + 1u64) << 7u64) | (c & 0x7Fu8).to_u64()
+            }
+            if drop >= name.len() { return .None }
+            name.truncate(name.len() - drop)
+        } else { name.truncate(1u64) }
         let e: u64 = if at < b.len { std.bytes.find_byte(b, at, b.len, 0u8) } else { b.len }
-        if drop > name.len() || e >= b.len { return true }
-        name.truncate(name.len() - drop)
+        if e >= b.len { return .None }
         name.push_bytes(b[at..e])
-        at = e + 1u64
-        if names_packages(name.view_of()) { return true }
+        // The older versions fill up to eight bytes.
+        at = if version == 4u64 { e + 1u64 } else { from + ((e - from) / 8u64 + 1u64) * 8u64 }
+        if !tracks && project_len(name.view_of()) < name.len() { tracks = true }
     }
-    false
+    // Then extensions, and a hash of it all.
+    while at + 8u64 + hash <= b.len { at += 8u64 + load_u32_be(b, at + 4u64) }
+    if at + hash != b.len { return .None }
+    .Some(tracks)
 }
 
 /// Why packages below `path` have to stay as they are, from what is in that folder or above it.
@@ -381,6 +429,22 @@ pub fn read_file_at(dir: std.os.DirFd, name: [u8], mut out: std.bytes.Bytes) -> 
     } catch { std.os.Errno { code } => if code == std.os.ENOENT || code == std.os.ELOOP { NO_FILE } else { code } }
 }
 
+/// Whether a folder with these entries is marked as a cache. Virtual environments are too.
+priv fn is_cache(dir: [u8], items: [walk.RawDirItem], names: std.bytes.Bytes) -> bool {
+    let (tag, env) = (false, false)
+    for n in items {
+        let name: [u8] = names.view_range(n.off.to_u64(), n.off.to_u64() + n.len.to_u64())
+        if std.bytes.eq(name, b"CACHEDIR.TAG") { tag = true }
+        if std.bytes.eq(name, b"pyvenv.cfg") { env = true }
+    }
+    tag && !env
+}
+
+/// Whether `name` in `dir` holds the packages of a Python that isn't an environment.
+pub fn whole_python(dir: [u8], name: [u8]) -> bool needs { std.os.Libc } {
+    (std.bytes.eq(name, b"site-packages") || std.bytes.eq(name, b"dist-packages")) && python_library(dir) && !in_environment(dir)
+}
+
 priv fn scan_dir(cfg: ScanCfg, want: Wanted, move job: Job, worker: u32, mut sc: Scratch, mut out: ScanOut, mut stack: std.VecDeque<Job>) -> u64
     needs { std.os.Libc, walk.DarwinBulkSys, Sys }
 {
@@ -418,18 +482,23 @@ priv fn scan_dir(cfg: ScanCfg, want: Wanted, move job: Job, worker: u32, mut sc:
         if cfg.share && job.pkg == INSIDE {
             // A repository in here is somebody's work. And Yarn 1 keeps its cache in folders that
             // look like projects.
+            let python: bool = is_modules_of_python(job.path.view_of())
             for i in 0..sc.items.len() {
                 let n: walk.RawDirItem = sc.items[i]
                 let name: [u8] = sc.names.view_range(n.off.to_u64(), n.off.to_u64() + n.len.to_u64())
                 if std.bytes.eq(name, b".git") { out.left.push(Left { path: copy_bytes(job.path.view_of()), why: TRACKED }); return 0u64 }
                 if std.bytes.eq(name, b".yarn-metadata.json") || std.bytes.eq(name, b".yarn-tarball.tgz") { return 0u64 }
+                if python && std.bytes.eq(last_part(job.path.view_of()), b"site-packages") && writes_in_place(job.path.view_of(), name) { out.left.push(Left { path: copy_bytes(job.path.view_of()), why: WRITES }); return 0u64 }
+                // Of a project in Python's packages that patches what is in its own `node_modules`.
+                if python && job.why == FREE && (std.bytes.eq(name, b"package.json") || std.bytes.eq(name, b"pnpm-workspace.yaml") || std.bytes.eq(name, b"node_modules")) && patches_packages(job.path.view_of()) { job.why = PATCHED }
             }
         }
         // An environment that was made read-only should stay out of reach of the others.
-        let closed: bool = cfg.share && job.pkg == INSIDE && (sc.stx.mode & 0o222u16) == 0u16
+        let closed: bool = cfg.share && job.pkg == INSIDE && ((sc.stx.mode & 0o222u16) == 0u16 || Sys.can_change(zeroed_path(job.path.view_of()).view_of()) == 0i32)
         if cfg.share && job.pkg == OUTSIDE {
             // A build can write over the files that it left there before.
             if job.why == FREE && build_output(job.path.view_of()[split_leaf(job.path.view_of()).0..full]) { job.why = BUILT }
+            if is_cache(job.path.view_of(), sc.items.view_of(), sc.names) { return 0u64 }
             for i in 0..sc.items.len() {
                 let n: walk.RawDirItem = sc.items[i]
                 let name: [u8] = sc.names.view_range(n.off.to_u64(), n.off.to_u64() + n.len.to_u64())
@@ -445,7 +514,7 @@ priv fn scan_dir(cfg: ScanCfg, want: Wanted, move job: Job, worker: u32, mut sc:
             let is_dir: bool = it.kind is std.sys.FileKind.Dir
             let pkg: u8 = job.pkg
             if (cfg.links || cfg.tree) && (it.kind is std.sys.FileKind.Symlink) {
-                if cfg.links && job.pkg == OUTSIDE && !std.bytes.eq(sc.names.view_range(a, e), b"node_modules") && !(std.bytes.eq(sc.names.view_range(a, e), b"site-packages") && in_environment(job.path.view_of())) { continue }
+                if cfg.links && job.pkg == OUTSIDE && !std.bytes.eq(sc.names.view_range(a, e), b"node_modules") && !environment_name(sc.names.view_range(a, e)) && !(std.bytes.eq(sc.names.view_range(a, e), b"site-packages") && in_environment(job.path.view_of())) { continue }
                 let n: i64 = Sys.read_link(dir.raw_fd(), sc.names.view_range(a, e + 1u64), mut sc.link.slice_mut(0u64, 4096u64))
                 if n <= 0i64 || n >= 4096i64 { bad_here = true; continue }
                 let to: [u8] = sc.link.view_of()[0u64..n.to_u64()]
@@ -462,6 +531,8 @@ priv fn scan_dir(cfg: ScanCfg, want: Wanted, move job: Job, worker: u32, mut sc:
                     if !is_dir || std.bytes.eq(name, b".git") { continue }
                     // Where npm, Yarn, bun, pnpm and others keep what they install from.
                     if cfg.share && store_name(name) { continue }
+                    // The packages of a whole Python, which belong to everybody.
+                    if cfg.share && whole_python(job.path.view_of(), name) { continue }
                     if std.bytes.eq(name, b"node_modules") || (std.bytes.eq(name, b"site-packages") && in_environment(job.path.view_of())) {
                         if job.why != FREE {
                             join_into(mut sc.path, job.path.view_of(), name)
@@ -475,7 +546,7 @@ priv fn scan_dir(cfg: ScanCfg, want: Wanted, move job: Job, worker: u32, mut sc:
                     continue
                 } else if !is_dir && python_list(name) { continue }
                 else if cfg.share && std.bytes.starts_with(name, b".bclones-tmp-") { continue }
-                else if cfg.share && is_dir && std.bytes.eq(name, b"node_modules") && is_modules_of_python(job.path.view_of()) && patches_packages(job.path.view_of()) {
+                else if cfg.share && is_dir && std.bytes.eq(name, b"node_modules") && job.why == PATCHED {
                     join_into(mut sc.path, job.path.view_of(), name)
                     out.left.push(Left { path: copy_bytes(sc.path.view_of()), why: PATCHED })
                     continue
