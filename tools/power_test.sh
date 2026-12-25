@@ -2,7 +2,7 @@
 # Cuts the power of a small virtual computer right after save, delete or undo, and looks at the files.
 # usage: power_test.sh BCLONES. Needs docker, which gets the kernel for it from Debian.
 b=$(realpath "$1"); docker image inspect bclones-uml > /dev/null 2>&1 || printf 'FROM debian:trixie\nRUN apt-get update -qq && apt-get install -y -qq --no-install-recommends user-mode-linux e2fsprogs > /dev/null\n' | docker build -q -t bclones-uml - > /dev/null || exit 2
-exec docker run --rm --network none --tmpfs /w:size=1200m,exec --tmpfs /dev/shm:size=400m,exec -v "$b:/b:ro" bclones-uml timeout -k 1 200 sh -c '
+exec docker run --rm --network none --tmpfs /w:size=1200m,exec --tmpfs /dev/shm:size=3g,exec -v "$b:/b:ro" bclones-uml timeout -k 1 200 sh -c '
 cat > /w/init <<"I"
 #!/bin/sh
 mount -t proc p /proc; mount -t sysfs s /sys 2> /dev/null; mount /dev/ubda /mnt; export HOME=/mnt/h PATH=/usr/sbin:/usr/bin:/sbin:/bin; cd /mnt
