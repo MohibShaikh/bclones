@@ -1,0 +1,46 @@
+# Builds for both processors, and runs the tests on each. ARM is a real one here.
+name: test
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: ARM64=1 ./dev.sh sh -c './build.sh && ./build.sh arm64 && blood test'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs
+          path: |
+            bclones
+            bclones-arm64
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, program: bclones}
+          - {runner: ubuntu-24.04-arm, program: bclones-arm64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: programs
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq strace acl
+      # Built here, because there is no download of it for ARM.
+      - run: cargo install fclones --version 0.35.0 --locked --root /tmp/fclones
+      - run: |
+          [ ${{ matrix.program }} = bclones ] || mv ${{ matrix.program }} bclones
+          chmod +x bclones && ./bclones --version
+          tools/test.sh /tmp/fclones/bin/fclones

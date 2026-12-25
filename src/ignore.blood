@@ -12,6 +12,8 @@ priv const SPLIT: u8 = 4u8
 priv const JUMP: u8 = 5u8
 priv const STUCK: u8 = 6u8
 priv const DONE: u8 = 7u8
+/// Any byte but the end of a line.
+priv const LINE: u8 = 8u8
 
 @derive(Copy)
 priv struct Op { code: u8, b: u8, x: u32, y: u32 }
@@ -22,7 +24,13 @@ priv const NAME: u8 = 1u8
 priv const ENDING: u8 = 2u8
 
 @derive(Copy)
-priv struct Rule { how: u8, keep: bool, dirs: bool, from: u64, len: u64 }
+priv struct Rule {
+    how: u8, keep: bool, dirs: bool, from: u64, len: u64,
+    /// The crate looks at the end of the file name first, and finds none in a path that ends in a dot.
+    named: bool = false,
+    /// `text[must..must + must_len]` is in every path that fits. Most rules fail here.
+    must: u64 = 0u64, must_len: u64 = 0u64,
+}
 
 @derive(Copy)
 priv struct ByteSet { w: [u64; 4] }
@@ -37,7 +45,7 @@ pub fn States.new() -> States { States { cur: [], next: [], todo: [], mark: [], 
 
 /// Parts of a parsed glob.
 @derive(Copy, Eq)
-priv enum Tok { Lit { b: u8 }, One, Star, Before, After, Between, Class { i: u32 }, Open, Comma, Close }
+priv enum Tok { Lit { b: u8 }, One, Star, Before, After, Between, Class { i: u32 }, Open, Comma, Close, Nothing }
 
 pub fn IgnoreFile.parse(data: [u8], base: u64) -> IgnoreFile {
     let f: IgnoreFile = IgnoreFile { base, rules: [], ops: [], sets: [], text: [] }
@@ -66,6 +74,19 @@ pub fn trimmed(s: [u8]) -> u64 {
         }
         return n
     }
+}
+
+/// Whether `w` is somewhere in `s`.
+pub fn holds(s: [u8], w: [u8]) -> bool {
+    if w.len == 0u64 { return true }
+    let i: u64 = 0u64
+    while i + w.len <= s.len {
+        i = std.bytes.find_byte(s, i, s.len, w[0u64])
+        if i + w.len > s.len { return false }
+        if std.bytes.eq(s[i..(i + w.len)], w) { return true }
+        i += 1u64
+    }
+    false
 }
 
 priv fn has(s: [u8], c: u8) -> bool { std.bytes.find_byte(s, 0u64, s.len, c) < s.len }
@@ -101,7 +122,7 @@ priv fn IgnoreFile.add(mut f: IgnoreFile, whole: [u8]) {
         let end: bool = s[0u64] == '*' && s.len > 1u64
         let word: [u8] = if end { s[1u64..s.len] } else { s }
         if plain(word) {
-            f.rules.push(Rule { how: if end { ENDING } else { NAME }, keep, dirs, from: f.text.len(), len: word.len })
+            f.rules.push(Rule { how: if end { ENDING } else { NAME }, named: true, keep, dirs, from: f.text.len(), len: word.len })
             for i in 0..word.len { f.text.push(word[i]) }
             return
         }
@@ -125,7 +146,36 @@ priv fn IgnoreFile.add(mut f: IgnoreFile, whole: [u8]) {
     let end: u64 = f.emit(toks, 0u64)
     if end != toks.len() { f.ops.truncate(from); f.sets.truncate(sets); return }
     f.op(DONE, 0u8, 0u32, 0u32)
-    f.rules.push(Rule { how: PROGRAM, keep, dirs, from, len: f.ops.len() - from })
+    // Which way the crate takes for this rule. It matters for names that end in a dot, and for those
+    // with a line break, which `**` matches only on some of the ways.
+    let first: u64 = if toks.len() > 0u64 && toks[0u64] == Tok.Before { 1u64 } else { 0u64 }
+    let lits: u64 = 0u64
+    let slash: bool = false
+    for k in first..toks.len() { if toks[k] is .Lit { b } { lits += 1u64; if b == '/' { slash = true } } }
+    let literal: bool = toks.len() > first && lits == toks.len() - first
+    let dot: bool = false
+    let k: u64 = toks.len()
+    while k > 0u64 {
+        k -= 1u64
+        let .Lit { b } = toks[k] else { break }
+        if b == '/' { break }
+        if b == '.' { dot = true; break }
+    }
+    let named: bool = if literal { first == 1u64 && !slash } else { dot }
+    let start: bool = first == 0u64 && toks.len() > 0u64 && lits == toks.len() - 1u64 && toks[toks.len() - 1u64] == Tok.After
+    if !named && !literal && !start { for q in from..f.ops.len() { if f.ops[q].code == ANY { f.ops[q].code = LINE } } }
+    // The longest run of plain bytes outside braces.
+    let (best, most) = (0u64, 0u64)
+    let run: u64 = 0u64
+    let depth: u64 = 0u64
+    for q in 0..toks.len() {
+        if toks[q] == Tok.Open { depth += 1u64 }
+        if toks[q] == Tok.Close { depth -= 1u64 }
+        if depth == 0u64 && toks[q] is .Lit { .. } { run += 1u64; if run > most { most = run; best = q + 1u64 - run } } else { run = 0u64 }
+    }
+    let must: u64 = f.text.len()
+    for q in best..(best + most) { if toks[q] is .Lit { b } { f.text.push(b) } }
+    f.rules.push(Rule { how: PROGRAM, keep, dirs, from, len: f.ops.len() - from, named, must, must_len: most })
 }
 
 /// Splits a glob into parts. False when it isn't one.
@@ -144,7 +194,8 @@ priv fn read_glob(g: [u8], mut out: Vec<Tok>, mut sets: Vec<ByteSet>) -> bool {
             out.push(Tok.Open); depth += 1u64; prev = c; continue
         }
         if c == '}' {
-            if depth == 0u64 { return false }
+            // The crate takes one too many for nothing.
+            if depth == 0u64 { out.push(Tok.Nothing); prev = c; continue }
             out.push(Tok.Close); depth -= 1u64; prev = c; continue
         }
         if c == ',' && depth > 0u64 { out.push(Tok.Comma); prev = c; continue }
@@ -176,7 +227,8 @@ priv fn read_glob(g: [u8], mut out: Vec<Tok>, mut sets: Vec<ByteSet>) -> bool {
             i += 1u64
             continue
         }
-        if prev != '/' { out.push(Tok.Star); prev = '*'; continue }
+        // The crate doesn't see here whether a sign in braces was escaped.
+        if prev != '/' && !(depth > 0u64 && (prev == ',' || prev == '{')) { out.push(Tok.Star); prev = '*'; continue }
         let suffix: bool = !more || (depth > 0u64 && (g[i] == ',' || g[i] == '}'))
         if !suffix && g[i] != '/' { out.push(Tok.Star); prev = '*'; continue }
         let last: Tok = out[out.len() - 1u64]
@@ -230,7 +282,7 @@ priv fn read_class(g: [u8], start: u64, mut out: Vec<Tok>, mut sets: Vec<ByteSet
         let an: u64 = char_len(g[a])
         let b: u64 = to[k]
         for q in a..(a + an) { s.put(g[q], g[q]) }
-        if a == b { continue }
+        if a == b || std.bytes.eq(g[a..(a + an)], g[b..(b + char_len(g[b]))]) { continue }
         if g[b] >= g[a + an - 1u64] { s.put(g[a + an - 1u64], g[b]) }
         for q in (b + 1u64)..(b + char_len(g[b])) { s.put(g[q], g[q]) }
     }
@@ -265,6 +317,7 @@ priv fn IgnoreFile.emit(mut f: IgnoreFile, toks: Vec<Tok>, at: u64) -> u64 {
             Tok.Before => { f.op(SPLIT, 0u8, p + 1u32, p + 5u32); f.up_to_slash() },
             Tok.After => { f.op(BYTE, '/', 0u32, 0u32); f.op(SPLIT, 0u8, p + 2u32, p + 4u32); f.op(ANY, 0u8, 0u32, 0u32); f.op(JUMP, 0u8, p + 1u32, 0u32) },
             Tok.Between => { f.op(BYTE, '/', 0u32, 0u32); f.op(SPLIT, 0u8, p + 2u32, p + 6u32); f.up_to_slash() },
+            Tok.Nothing => (),
             Tok.Comma | Tok.Close => return i,
             Tok.Open => {
                 let jumps: Vec<u64> = []
@@ -320,7 +373,7 @@ priv fn IgnoreFile.runs(f: IgnoreFile, from: u64, text: [u8], mut s: States) -> 
         for k in 0..s.cur.len() {
             let p: u32 = s.cur[k]
             let o: Op = ops[p.to_u64()]
-            let ok: bool = if o.code == BYTE { o.b == c } else if o.code == PART { c != '/' } else if o.code == ANY { true }
+            let ok: bool = if o.code == BYTE { o.b == c } else if o.code == PART { c != '/' } else if o.code == ANY { true } else if o.code == LINE { c != '\n' }
                 else if o.code == CLASS { (f.sets[o.x.to_u64()].w[c.to_u64() / 64u64] >> (c.to_u64() % 64u64)) & 1u64 == 1u64 } else { false }
             if ok { s.enter(ops, p + 1u32) }
         }
@@ -337,9 +390,11 @@ pub fn IgnoreFile.ignores(f: IgnoreFile, path: [u8], name: [u8], is_dir: bool, m
         i -= 1u64
         let r: Rule = f.rules[i]
         if r.dirs && !is_dir { continue }
+        if r.named && path[path.len - 1u64] == '.' { continue }
+        if r.must_len > 0u64 && !holds(path[at..path.len], f.text.view_of()[r.must..(r.must + r.must_len)]) { continue }
         let hit: bool = if r.how == PROGRAM { f.runs(r.from, path[at..path.len], mut s) } else {
             let w: [u8] = f.text.view_of()[r.from..(r.from + r.len)]
-            if r.how == NAME { std.bytes.eq(name, w) } else { name.len >= w.len && std.bytes.eq(name[(name.len - w.len)..name.len], w) }
+            if r.how == NAME { std.bytes.eq(name, w) } else { name.len >= w.len && std.bytes.eq(name[(name.len - w.len)..name.len], w) && (has(w, '.') || !has(path[at..(path.len - name.len)], '\n')) }
         }
         // The last rule that fits decides.
         if hit { return !r.keep }
@@ -364,6 +419,7 @@ pub fn global_ignore() -> Setting needs { std.sys.Env, std.os.Libc } {
         let here: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
         let _ = read_file_at(here, p.view_of(), mut data)
         let _ = std.os.DirFd.into_raw(move here)
+        if odd_letters(data.view_of()) { return Setting.Unsure }
         let (at, end) = excludes_line(data.view_of())
         if at == end { continue }
         let v: [u8] = data.view_range(at, end)
@@ -375,6 +431,28 @@ pub fn global_ignore() -> Setting needs { std.sys.Env, std.os.Libc } {
     let p: std.bytes.Bytes = std.bytes.Bytes.new()
     join_into(mut p, config.view_of(), b"git/ignore")
     Setting.Path { path: p }
+}
+
+/// Whether settings that name `excludesfile` have white space outside ASCII, or a long s, which the
+/// crate takes for an s.
+pub fn odd_letters(d: [u8]) -> bool {
+    let found: bool = false
+    for i in 0..d.len {
+        if d[i] < 0x80u8 { continue }
+        if d[i] == 0xC5u8 && i + 1u64 < d.len && d[i + 1u64] == 0xBFu8 { return true }
+        // `trimmed` knows all white space.
+        if i > 0u64 && trimmed(d[0u64..(i + 1u64)]) <= i - 1u64 { found = true }
+    }
+    if !found { return false }
+    let key: [u8] = "excludesfile"
+    let i: u64 = 0u64
+    while i + key.len <= d.len {
+        let same: bool = true
+        for k in 0..key.len { if (d[i + k] | 0x20u8) != key[k] { same = false; break } }
+        if same { return true }
+        i += 1u64
+    }
+    false
 }
 
 priv fn space(c: u8) -> bool { c == ' ' || (c >= 9u8 && c <= 13u8) }
@@ -395,7 +473,10 @@ pub fn excludes_line(d: [u8]) -> (u64, u64) {
         while q < d.len && space(d[q]) { q += 1u64 }
         if q < d.len && d[q] == '=' {
             q += 1u64
+            let from: u64 = q
             while q < d.len && space(d[q]) { q += 1u64 }
+            // Nothing but white space up to the end: its last sign counts as the value.
+            while q == d.len || (q > from && space(d[q]) && d[q] == '\n') { if q == from { break }; q -= 1u64 }
             let e: u64 = std.num.min(std.bytes.find_byte(d, q, d.len, '\n'), d.len)
             if e > q { return (q, e) }
         }

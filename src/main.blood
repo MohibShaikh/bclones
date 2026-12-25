@@ -5,6 +5,7 @@ namespace bclones
 extern service PassOn {
     fn exec(args: [u8], count: u64) -> i32 = "bclones_pass_on";
     fn open_files() -> u64 = "bclones_open_files";
+    fn cpu_known() -> i32 = "bclones_cpu_known";
 }
 
 /// Hands a command that bclones doesn't cover to the real fclones. Returns only if there is none.
@@ -34,9 +35,18 @@ priv fn read_stdin_paths(mut o: Options) needs { std.sys.Stdio } fails { std.sys
     }
 }
 
-/// The absolute path of an open directory, with symbolic links resolved.
+/// `O_PATH` of Linux, the same on x86-64 and ARM. It opens a folder that may only be passed through.
+priv const PASS: i32 = 0x20_0000i32
+
+/// The absolute path of a folder that can be read, with symbolic links resolved.
 priv fn dir_path(path: [u8]) -> std.bytes.Bytes needs { std.os.Libc } fails { std.os.Errno } {
-    let d: std.os.DirFd = std.os.DirFd.open_dir_bytes(path)?
+    std.os.DirFd.close_quiet(move std.os.DirFd.open_dir_bytes(path)?)
+    real_path(path)?
+}
+
+/// The same for any folder that there is.
+priv fn real_path(path: [u8]) -> std.bytes.Bytes needs { std.os.Libc } fails { std.os.Errno } {
+    let d: std.os.DirFd = std.os.DirFd.from_raw(std.os.into_raw(move open_path(path, PASS, 0u32)?))
     defer std.os.DirFd.close_quiet(move d)
     let buf: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
     let n: u64 = d.borrow_dir().readlinkat("/proc/self/fd/${d.raw_fd()}", mut buf.slice_mut(0u64, 8192u64))?
@@ -48,6 +58,8 @@ priv fn open_path(path: [u8], flags: i32, mode: u32) -> std.os.Fd needs { std.os
     defer { let _ = std.os.DirFd.into_raw(move cwd) }
     cwd.open_at_bytes(path, flags, mode)?
 }
+
+priv fn is_ascii(b: [u8]) -> bool { for i in 0..b.len { if b[i] >= 128u8 { return false } }; true }
 
 priv fn split_leaf(p: [u8]) -> (u64, u64) {
     let i: u64 = p.len
@@ -103,6 +115,18 @@ priv fn as_typed(base: [u8], raw: [u8], real: [u8]) -> bool {
     std.bytes.eq(full.view_of(), real)
 }
 
+/// Whether one of the paths is inside another one, or the same.
+priv fn nested(roots: Vec<std.bytes.Bytes>) -> bool {
+    for i in 0..roots.len() {
+        let a: [u8] = roots[i].view_of()
+        for k in 0..roots.len() {
+            let b: [u8] = roots[k].view_of()
+            if i != k && std.bytes.starts_with(b, a) && (a.len == b.len || a.len == 1u64 || b[a.len] == '/') { return true }
+        }
+    }
+    false
+}
+
 priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, PassOn, Sys }
 {
@@ -110,7 +134,7 @@ priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
     let began: i64 = std.sys.Clock.wall().ns
     // Paths from the command line have to exist. Those from standard input may be gone by now.
     let named: u64 = o.paths.len()
-    let base: std.bytes.Bytes = try { dir_path(b".")? } catch { std.os.Errno { .. } => return fault("can't find the current directory") }
+    let base: std.bytes.Bytes = try { real_path(b".")? } catch { std.os.Errno { .. } => return fault("can't find the current directory") }
     let threads: u64 = std.num.clamp(if o.threads > 0u64 { o.threads } else { std.os.cpu_count() }, 1u64, 64u64)
     let cfg: ScanCfg = ScanCfg {
         depth: o.depth, hidden: o.hidden, no_ignore: o.no_ignore, one_fs: o.one_fs, min: o.min, max: o.max,
@@ -129,6 +153,19 @@ priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
         }
     }
 
+    let want: Wanted = Wanted {}
+    let ascii: bool = is_ascii(base.view_of())
+    for g in o.names { want.names.push(Pattern.of(g, .None)) }
+    for g in o.not_paths { want.not.push(Pattern.of(g, .Some(base.clone()))) }
+    for g in o.under_paths { want.paths.push(Pattern.of(g, .Some(base.clone()))); if !is_ascii(g) { ascii = false } }
+    for p in want.names { if p.too_long() { return pass_on(args, "the pattern is too long for bclones") } }
+    for p in want.not { if p.too_long() { return pass_on(args, "the pattern is too long for bclones") } }
+    for p in want.paths { if p.too_long() { return pass_on(args, "the pattern is too long for bclones") } }
+    // With other letters, fclones counts bytes where it means characters, and misses folders.
+    if o.under_paths.len() > 0u64 && !ascii { return pass_on(args, "bclones has --path only for ASCII") }
+    // It puts a question mark for a replacement character there, too.
+    if o.not_paths.len() > 0u64 && (!std.bytes.is_valid_utf8(base.view_of()) || has_text(base.view_of(), "\u{fffd}")) { return pass_on(args, "the name of the current folder has letters that aren't valid") }
+
     // Only now, because fclones would find standard input empty.
     if o.stdin { try { read_stdin_paths(mut o)? } catch { e => return fault("can't read standard input: $e") } }
 
@@ -138,6 +175,7 @@ priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
     let missing: bool = false
     let usable: u64 = 0u64
     let spinning: bool = false
+    let roots: Vec<std.bytes.Bytes> = []
     let states: States = States.new()
     let stx: std.os.StatxBuf = std.os.zero_statx()
     let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
@@ -154,7 +192,8 @@ priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
             if (stx.mode & 0xF000u16) != 0x4000u16 || o.depth > 0u64 { usable += 1u64 }
             if !spinning { spinning = rotational(stx_dev(stx)) }
             if (stx.mode & 0xF000u16) == 0x4000u16 {
-                let p: std.bytes.Bytes = dir_path(raw)?
+                let p: std.bytes.Bytes = real_path(raw)?
+                roots.push(p.clone())
                 odd = o.isolate && !as_typed(base.view_of(), raw, p.view_of())
                 if o.depth == 0u64 { warn(mut loose.warnings, "skipping directory", raw, std.os.EISDIR) }
                 else if skipped(global, !o.hidden, p.view_of(), true, mut states) {
@@ -163,7 +202,7 @@ priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
                     push_escaped(mut loose.warnings, raw)
                     loose.warnings.push_str("; to search it, add -. or -A\n")
                 }
-                else {
+                else if want.enters(p.view_of()) {
                     let n: u64 = p.len()
                     jobs.push(Job { path: p, base: n, depth: 0u32, root: i.to_u32(), dev: stx_dev(stx), ignores: global.clone() })
                 }
@@ -172,11 +211,12 @@ priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
                 let (leaf, end) = split_leaf(raw)
                 let name: [u8] = raw[leaf..end]
                 if (stx.mode & 0xF000u16) == 0x8000u16 && stx.size >= o.min && stx.size <= o.max {
-                    let p: std.bytes.Bytes = (if leaf == 0u64 { dir_path(b".")? } else { dir_path(raw[0u64..leaf])? })
+                    let p: std.bytes.Bytes = (if leaf == 0u64 { real_path(b".")? } else { real_path(raw[0u64..leaf])? })
                     let full: std.bytes.Bytes = std.bytes.Bytes.new()
                     join_into(mut full, p.view_of(), name)
+                    roots.push(full.clone())
                     odd = o.isolate && !as_typed(base.view_of(), raw, full.view_of())
-                    if name_kept(o.names, name) && !skipped(global, !o.hidden, full.view_of(), false, mut states) {
+                    if want.names_it(name) && want.enters(full.view_of()) && want.places_it(full.view_of()) && !skipped(global, !o.hidden, full.view_of(), false, mut states) {
                         let off: u64 = loose.names.len()
                         loose.names.push_bytes(name)
                         loose.files.push(FileRec { size: stx.size, dev: stx_dev(stx), ino: stx.ino, name_off: off, name_len: name.len.to_u32(), dir: loose.dirs.len().to_u32(), worker: 0u32, root: i.to_u32(), mtime: stx_mtime(stx), ctime: stx_ctime(stx), nlink: stx.nlink, blocks: stx.blocks, uid: stx.uid, gid: stx.gid, mode: stx.mode })
@@ -192,6 +232,8 @@ priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
         // As in fclones, a path that isn't there stops the search, and one that can't be read doesn't.
         if code != 0i32 { if !exists && i < named { missing = true }; warn(mut loose.warnings, "can't access", raw, code) }
     }
+    // fclones gives a file to the first path that it is under, whichever search found it.
+    if o.isolate && nested(roots) { return pass_on(args, "bclones has --isolate only for paths that aren't inside each other") }
     if missing {
         std.os.write_stderr(loose.warnings.view_of())
         std.sys.Stdio.eprintln("bclones: some input paths could not be accessed")
@@ -213,7 +255,7 @@ priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
         } }
     }
 
-    let outs: Vec<ScanOut> = scan(cfg, o.names, move jobs, threads)
+    let outs: Vec<ScanOut> = scan(cfg, want, move jobs, threads)
     for i in 0..loose.files.len() { loose.files[i].worker = outs.len().to_u32() }
     outs.push(move loose)
     let gc: GroupCfg = GroupCfg { rf: o.rf, under: o.under, match_links: o.match_links, isolate: o.isolate, roots: o.paths.len(), threads: if o.threads == 0u64 && spinning { 1u64 } else { threads }, open_files: PassOn.open_files() }
@@ -244,9 +286,11 @@ priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.os.Argv, std.tasks.Tasks = std.tasks.PoolTasks, walk.DarwinBulkSys, PassOn, Sys } {
         std.sys.Process.ignore_sigpipe()
+        if PassOn.cpu_known() == 0i32 { return fault("uname doesn't say aarch64 here, as under linux32; nothing was changed") }
         let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
         if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"waste") { return waste_main(args) }
         if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"save") { return save_main(args) }
+        if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"delete") { return delete_main(args) }
         if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"folders") { return folders_main(args) }
         if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"undo") { return undo_main(args) }
         let parsed: Result<Options, Fault> = try parse(args)

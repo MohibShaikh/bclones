@@ -20,7 +20,7 @@ def corpus(d):
             x = bytearray(base); x[at] ^= 1; put(f"sizes/{n}/flip{at}", bytes(x))
         put(f"sizes/{n}/zero1", bytes(n)); put(f"sizes/{n}/zero2", bytes(n))
     for i in range(3000): put(f"many/{i % 37}/{i % 11}/f{i}", str(i % 900).encode() * (i % 5 + 1))
-    for name in ("sp ace", "new\nline", "tab\t", 'quo"te', "it's", "back\\slash", "com,ma", "ünï", b"bad\xff\xfe", "-dash", "$x"): 
+    for name in ("sp ace", "new\nline", "tab\t", 'quo"te', "it's", "back\\slash", "com,ma", "ünï", b"bad\xff\xfe", "-dash", "$x", *(b"x" + s + e for s in (b"\xc2", b"\xe2", b"\xe2\x80", b"\xf0\x9f", b"\xed\xa0", b"\xff", b"") for e in (b"\xc2\xa0", b"\xe2\x80\x83", b"\\", b"\x7f", b" ", b"a"))): 
         put(os.path.join(b"names", os.fsencode(name)), b"same names")
     put("ig/.gitignore", b"*.log\n/top\nbuild/\n!keep.log\n"); put("ig/sub/.gitignore", b"local\n"); put("ig/fd/.fdignore", b"skipme\n"); put("ig/.ignore", b"plain\n")
     for p in ("a.log", "keep.log", "top", "sub/top", "sub/local", "sub/deep/local", "local", "build/x", "sub/build/x", "fd/skipme", "skipme", "plain", "ok1", "ok2"): put("ig/" + p, b"ignore test")
@@ -98,6 +98,40 @@ try:
     for a, q in ((["group", "-qLH", "links"], ["-LH", "links"]), (["group", "-q", "-L", "--name", "-q", "links"], ["-L", "--name", "-q", "links"])):
         x, y = subprocess.run([B, *a], cwd=d, capture_output=True), subprocess.run([F, "group", *q], cwd=d, capture_output=True)
         if x.returncode != y.returncode or [l for l in x.stdout.splitlines() if l[:1] != b"#"] != [l for l in y.stdout.splitlines() if l[:1] != b"#"]: bad.append(f"HANDED {a}: exit {x.returncode} vs {y.returncode} {x.stderr[-150:]}")
+    # What an audit of the patterns found. Each has its own folder: cwd, arguments, input, more environment.
+    a = f"{d}/audit"
+    def put(p, data=b"precious"): os.makedirs(os.path.dirname(f"{a}/{p}"), exist_ok=True); open(f"{a}/{p}", "wb").write(data)
+    for p in ("f/2026-01/1", "f/2026-01/2", "g/1.2/.*/x", "g/1.2/.*/y", "u/\ufffd/a", "u/\ufffd/b", "u/?/a", "u/?/b", "i/d1/a", "i/d1/sub/deep/b", "i/d1/.hid/sub/b", "p/priv/a", "p/priv/c", "p/b", "l/a.log", "l/b.log"): put(p)
+    for n in (999999, 1000000, 1000999, 1001000, 1001): put(f"s/{n}/a", bytes(n)); put(f"s/{n}/b", bytes(n))
+    homes = []
+    for i, s in enumerate(("\u00a0excludesfile = ~/ign\n", "excludesfile\u00a0= ~/ign\n", "\u2000excludesfile = ~/ign\n", "excludesfile\u3000=~/ign\n", "exclude\u017ffile = ~/ign\n", "name = J\u00fcrgen\nexcludesfile = ~/ign\n", "\u0085excludesfile = ~/ign\n")):
+        put(f"h{i}/ign", b"*.log\n"); put(f"h{i}/.gitconfig", s.encode()); homes.append(("l", ["."], None, {"HOME": f"{a}/h{i}", "XDG_CONFIG_HOME": f"{a}/h{i}/none"}))
+    os.chmod(f"{a}/p/priv", 0o111)
+    odd = [("f", ["--path", "2026-01/1", "--path", "2026-01/2", "--", "2026-01/1", "2026-01/2"]), ("f/2026-01", ["--stdin", "--path", "1", "--path", "2"], b"1\n2\n"), ("g", ["-.", "--path", "1.2/**", "."]), ("u/\ufffd", ["--exclude", "a", f"{a}/u/?"]), ("u/\ufffd", ["--exclude", "a", "--unique", "."]),
+        ("i", ["-I", "-d", "1", "d1", "d1/sub"]), ("i", ["-I", "d1", "d1/.hid/sub"]), ("i", ["-I", "d1/sub", "d1"]), ("i", ["-I", "d1", "d1"]), ("p", ["--unique", "priv/a", "b"]), ("p", ["priv/a", "priv/c"]), ("p/priv", ["a", "c"]), ("p", ["priv", "b"]), ("p", ["."]),
+        ("l", ["--output=", "."]), ("l", ["-o", "", "."]), ("l", ["-V"]), ("l", ["-AV"]), ("l", ["-d=1", "."]), ("l", ["--name", "{a,b,c,d,e,f,g,h,i,j}" * 8, "."]), *homes]
+    odd += [("s", [o, v, "."]) for o in ("--min", "--max") for v in ("1.001MB", "1.000001MB", "0.999999MB", "1.001k", "1.0009999KB", "0.000977MiB", "0.001GB", "0.00100099GB", "0.0000009313GiB", "0.000001TB", "1\tKB", "1 KB", "1  kib", "18446744073709551614", "8TiB", "9000TB", "1Ki", "1ib", " 1k", "1k\u00a0", "1\u3000", "1\u00a0k", "1\u00fc", "7TB", "8TB")]
+    def strange(c):
+        cwd, args, feed, env = (*c, None, None)[:4]; out = []
+        for exe in (B, F):
+            p = subprocess.run([exe, "group", "-f", "json", *args], cwd=f"{a}/{cwd}", input=feed or b"", capture_output=True, env={**os.environ, **(env or {})})
+            out.append((p.returncode, sorted((g["file_len"], g["files"]) for g in json.loads(p.stdout)["groups"]) if p.returncode == 0 and p.stdout[:1] == b"{" else None))
+        return None if out[0] == out[1] else f"AUDITED {c[:3]}: {str(out[0])[:300]} vs {str(out[1])[:300]}"
+    bad += [r for r in map(strange, odd) if r]; cases += odd
+    for q in (["-q", "-q", "group", "."], ["--progress=auto", "--progress=false", "group", "."], ["-q", "group", "-q", "--name", "[a-z]", "."]):
+        n = subprocess.run([B, *q], cwd=f"{a}/l", capture_output=True).returncode; cases.append(q)
+        if n != (0 if "--name" in q else 2): bad.append(f"AUDITED {q}: exit {n}")
+    for args, home in ((["."], 0), (["-I", os.fsdecode(b"d1\xc2\xc2\xa0"), "d2"], 0), (["."], "s")):
+        # The dry run has to name the same files: a report that is read wrongly deletes something else.
+        q = f"{a}/mangled{len(args)}{home}"; [put(f"mangled{len(args)}{home}/" + p, v) for p, v in ((("b", b"DUPLICATE"), (os.fsdecode(b"x\xc2\xc2\xa0"), b"DUPLICATE"), (os.fsdecode(b"x\xc2"), b"PRECIOUS!")) if len(args) == 1 else ((os.fsdecode(b"d1\xc2\xc2\xa0/f"), b"x"), ("d2/f", b"x")))]; env = dict(os.environ)
+        if home: put("hs/ign", b"b\nx*\n"); put("hs/.gitconfig", "name = J.\u00a0Doe\nexclude\u017ffile = ~/ign\n".encode()); env |= {"HOME": f"{a}/hs", "XDG_CONFIG_HOME": f"{a}/hs/none"}
+        r = [subprocess.run([F, "remove", "--dry-run"], input=subprocess.run([e, "group", *args], cwd=q, capture_output=True, env=env).stdout, cwd=q, capture_output=True) for e in (B, F)]; cases.append(0)
+        if (r[0].returncode, r[0].stdout) != (r[1].returncode, r[1].stdout): bad.append(f"MANGLED {args}: {r[0].returncode} {r[0].stdout} {r[0].stderr[-200:]} vs {r[1].stdout}")
+    r = subprocess.run([B, "remove", "--dry-run", "--name", "group", "-q"], cwd=f"{a}/l", input=b"", capture_output=True).returncode; cases.append(0)
+    if r != 2: bad.append(f"remove took -q: {r}")
+    x = subprocess.run([B, "group", "-Ao=out.txt", "."], cwd=f"{a}/l", capture_output=True); cases.append(0)
+    if x.returncode or not os.path.exists(f"{a}/l/out.txt"): bad.append("-o=FILE has another name")
+    os.chmod(f"{a}/p/priv", 0o755)
     cases += lines + feeds + [0, 0, 0]
     os.chmod(f"{d}/shut", 0o755)
     pipes = [["."], ["-A", "-.", "."], ["-f", "json", "."], ["-A.s", "4k", "."], ["-qA", "."], ["--min=1KiB", "."], ["-n2", "."], ["names"], ["-t", "2", "--exclude", "sizes/**", "."]]

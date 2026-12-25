@@ -83,6 +83,8 @@ def check(d, k, *paths):
     return False
 def shown(p):
     """A path as bclones writes it."""
+    try: p.encode(); return p
+    except UnicodeEncodeError: pass
     return "".join(f"\\x{ord(c) - 0xdc00:02X}" if 0xdc80 <= ord(c) <= 0xdcff else {"\\": "\\\\", "\n": "\\n"}.get(c, c) for c in p)
 try:
     start = int(sys.argv[3]) if len(sys.argv) > 3 else 0

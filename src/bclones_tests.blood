@@ -16,6 +16,15 @@ test "sizes" {
     assert (parse_size("2.25TB") ?? 0u64) == 2_250_000_000_000u64
     assert parse_size("1.").is_none()
     assert parse_size("99999999999TB").is_none()
+    // The rounding of fclones.
+    assert (parse_size("1.001MB") ?? 0u64) == 1_000_999u64
+    assert (parse_size("1.000001MB") ?? 0u64) == 1_000_000u64
+    for s in ["1\tKB", "18446744073709551614", "1 k b", "1ib"] { assert parse_size(s).is_none() }
+}
+
+test "git settings with odd white space" {
+    for s in ["\u{a0}excludesfile = x", "excludesfile\u{3000}= x", "exclude\u{17f}file = x\n[a]"] { assert odd_letters(s) }
+    for s in ["excludesfile = x", "name = \u{fc}\nexcludesfile = x", "\u{a0}name = x"] { assert !odd_letters(s) }
 }
 
 test "human sizes" {
@@ -80,6 +89,16 @@ test "a block that once wiped the old hash" {
 }
 
 test "patterns that bclones reads itself" {
-    assert plain_glob("*.log") && plain_glob("a-b *")
-    for g in ["", "a?", "**", "@(a|b)", "{a,b}", "[ab]", "!x", "a/b", "ü", "\\\\*", "+(x)"] { assert !plain_glob(g) }
+    for g in ["*.log", "a-b *", "a?", "**/x/**", "{a,b}*", "ü", "\\*", "!x", "a+"] { assert known_glob(g) }
+    for g in ["", "@(a|b)", "[ab]", "{a,{b}}", "{a", "a}", "+(x)", "a\\", "a\\b", "^a", "a$", "{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}"] { assert !known_glob(g) }
+}
+
+priv fn m(g: str, s: str, start: bool) -> bool { Pattern.of(g, .Some(copy_bytes(b"/w"))).matches(s, start) }
+
+test "what patterns for paths match" {
+    assert m("a", "/w/a", false) && !m("a", "/w/ab", false) && m("a", "/w/ab/", true) && !m("a", "/a", false)
+    assert m("*.log", "/w/x.log", false) && !m("*.log", "/w/d/x.log", false) && m("**.log", "/w/d/x.log", false)
+    assert m("**/t/**", "/q/t/", true) && !m("**/t/**", "/q/tt/", true) && m("/q/*/c", "/q/b/c", false)
+    assert m("?", "/w/ü", false) && !m("??", "/w/ü", false) && m("?b?", "/w/übü", false)
+    assert m("{a,b*}/c", "/w/bbb/c", false) && !m("{a,b*}/c", "/w/ab/c", false) && m("\\*", "/w/*", false) && !m("\\*", "/w/a", false)
 }

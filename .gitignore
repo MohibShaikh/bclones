@@ -1,4 +1,5 @@
 .blood/
 /bclones
+/bclones-arm64
 __pycache__/
 /dist/

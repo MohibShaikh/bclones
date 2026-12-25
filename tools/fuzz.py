@@ -11,6 +11,10 @@ def glob(r):
     s = "".join(atom() for _ in range(r.choice([1, 1, 2])))
     for _ in range(r.choice([0, 0, 1, 2])): s += "/" + atom()
     return r.choice(["", "", "", "**/", "./", "/"]) + s + r.choice(["", "", "", "/", "/**", "/*"])
+def easy(r):
+    """A pattern for paths that bclones reads itself."""
+    atom = lambda: r.choice(["a", "b", "ab", "keep", "*", "?", "**", ".log", "*.log", "{a,b}", "{a,keep,}", "build", ".", "x y", "ü", "A", "\\*", "?b", "a.b.c", "-d", "#x", "*o*", "\\(a\\)", "a\\[1\\]", "node_*"])
+    return r.choice(["", "", "**/", "**/", "./", "/", "/dev/shm/**/", "/dev/*/*/*/"]) + "/".join("".join(atom() for _ in range(r.choice([1, 1, 1, 2]))) for _ in range(r.choice([1, 1, 2, 3]))) + r.choice(["", "", "", "/", "/**", "/*", "*", "**"])
 def ignore(r):
     atom = lambda: r.choice(["a", "b", "ab", "keep", "*.log", "a.log", "build", "a*", "?", "[ab]", ".h", "*", "**", "x y", "node_modules", "keep.log", "\\#x", "\\!y", "A", "a.b.c", "a[1]"])
     lines = []
@@ -35,8 +39,8 @@ def options(r):
     o = []
     for f, p in ((["-."], .4), (["-A"], .3), (["-H"], .2), (["-1"], .1), (["-i"], .1), (["-L"], .05), (["-S"], .05)):
         if r.random() < p: o += f
-    for n, p in (("--name", .3), ("--exclude", .3), ("--path", .15)):
-        if r.random() < p: o += [n, r.choice(["a*", "*.log", "?", "*", "a.log", "*a*", "??", "?.log", "??.log", "*?.log", "???"]) if n == "--name" and r.random() < .7 else glob(r)]
+    for n, p in (("--name", .3), ("--exclude", .35), ("--exclude", .1), ("--path", .2)):
+        if r.random() < p: o += [n, r.choice(["a*", "*.log", "?", "*", "a.log", "*a*", "??", "?.log", "??.log", "*?.log", "???"]) if n == "--name" and r.random() < .6 else easy(r) if r.random() < .8 else glob(r)]
     for n, vs, p in (("-d", "0123", .15), ("-s", ["0", "1", "4", "5kB", "4.9KiB"], .2), ("--max", ["3", "5000", "20KB"], .1), ("-n", "012", .1), ("--rf-under", "123", .07), ("--unique", None, .05)):
         if r.random() < p and not (n in ("--rf-under", "--unique") and {"-n", "--rf-under"} & set(o)): o += [n] + ([r.choice(vs)] if vs else [])
     return o
@@ -72,7 +76,7 @@ def one(k):
         if r.random() < .1:
             feed = r.choice(["\n", "\r\n"]).join(r.choice(tops or ["."]) for _ in range(r.randint(1, 3))).encode() + r.choice([b"", b"\n", b"\r"]); a = a[:a.index("--")] + ["--stdin"] + (["--", r.choice(tops)] if tops and r.random() < .4 else [])
         a = (a, env, feed)
-        x, y = run(B, a, d), run(F, a, d); bad = x != y; stat["ok" if x[0] == 0 else "refused"] += 1; stat["with groups"] += bool(x[1]); stat["handed over"] += bool({"--exclude", "--path", "-L", "-S"} & set(a[0])); stat["isolate"] += "-I" in a[0]; stat["stdin"] += "--stdin" in a[0]; stat["git settings matter"] += bool(env) and "-A" not in a[0] and r.random() < .3 and run(B, (a[0], None, feed), d) != x; stat["ignore rules matter"] += "-A" not in a[0] and x[0] == 0 and r.random() < .2 and run(B, (["-A", *a[0]], env, feed), d) != x
+        x, y = run(B, a, d), run(F, a, d); bad = x != y; stat["ok" if x[0] == 0 else "refused"] += 1; stat["with groups"] += bool(x[1]); own = r.random() < .3 and run(B, (a[0], {**(env or os.environ), "PATH": "/none"}, feed), d); stat["sampled"] += bool(own); stat["handed over"] += bool(own) and own[0] == 2; pat = {"--exclude", "--path"} & set(a[0]); stat["own patterns with groups"] += bool(own and own[0] == 0 and pat and own[1]); stat["isolate"] += "-I" in a[0]; stat["stdin"] += "--stdin" in a[0]; stat["git settings matter"] += bool(env) and "-A" not in a[0] and r.random() < .3 and run(B, (a[0], None, feed), d) != x; stat["ignore rules matter"] += "-A" not in a[0] and x[0] == 0 and r.random() < .2 and run(B, (["-A", *a[0]], env, feed), d) != x
         if not bad and x[1] and not {"--unique", "--rf-under"} & set(a[0]): bad = doomed(B, a, d) != doomed(F, a, d)
         if bad: out.append(f"tree {k} {a[0]} {feed}: exit {x[0]} vs {y[0]}, only bclones {[g for g in x[1] or [] if g not in (y[1] or [])][:2]}, only fclones {[g for g in y[1] or [] if g not in (x[1] or [])][:2]}")
     if out and os.environ.get("KEEP"): shutil.copytree(d, f"{os.environ['KEEP']}/{k}", symlinks=True)
@@ -86,6 +90,6 @@ try:
             k += 30
 finally: shutil.rmtree(T, ignore_errors=True)
 for b in bad[:int(os.environ.get("SHOW", "8"))]: print(b[:700])
-ok = stat["with groups"] > total / 5 and stat["ignore rules matter"] > total / 200
+ok = stat["own patterns with groups"] > total / 200 and stat["with groups"] > total / 5 and stat["ignore rules matter"] > total / 200
 if not ok: print("this test compared too little to mean anything")
 print(f"seed {seed}: {total} random cases, {len(bad)} differ", dict(stat)); sys.exit(bool(bad) or not ok)
