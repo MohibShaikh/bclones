@@ -1,0 +1,42 @@
+# Builds for both processors and runs the tests on each, ARM on a real one.
+name: test
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: ARM64=1 ./dev.sh sh -c './build.sh && ./build.sh arm64 && blood test'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bclones-arm64
+          path: bclones-arm64
+      - name: Get fclones 0.35.0
+        run: |
+          curl -fsSL -o /tmp/f.tar.gz https://github.com/pkolaczk/fclones/releases/download/v0.35.0/fclones-0.35.0-linux-glibc-x86_64.tar.gz
+          echo "24631bca99e4c20707d12f24676e83a5f1169bd350924dd9852157b243246dff  /tmp/f.tar.gz" | sha256sum -c
+          mkdir /tmp/f && tar xzf /tmp/f.tar.gz -C /tmp/f && sudo install "$(find /tmp/f -name fclones -type f)" /usr/local/bin/
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq strace
+      - run: tools/test.sh /usr/local/bin/fclones
+  arm64:
+    needs: x86_64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: bclones-arm64
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq strace
+      # There is no download of fclones for ARM.
+      - run: cargo install fclones --version 0.35.0 --locked --root /tmp/f
+      - run: chmod +x bclones-arm64 && mv bclones-arm64 bclones && ONLY_NATIVE=1 tools/test.sh /tmp/f/bin/fclones
