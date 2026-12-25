@@ -16,7 +16,9 @@ priv const MANY: u8 = 2u8
 priv const ALL: u8 = 3u8
 
 /// `ways`: a path matches if one of them does. Braces make several.
-pub struct Pattern { ways: Vec<Vec<Step>>, fixed: std.bytes.Bytes }
+/// `lead`: the `led` letters that all ways begin with. `must`: for each way, a text that is in every
+/// path that fits. Most paths fail there.
+pub struct Pattern { ways: Vec<Vec<Step>>, fixed: std.bytes.Bytes, lead: std.bytes.Bytes, led: u64, must: Vec<std.bytes.Bytes> }
 
 /// What a scan looks for. `paths` and `not` are full paths, and `names` are for the last part.
 pub struct Wanted { names: Vec<Pattern> = [], paths: Vec<Pattern> = [], not: Vec<Pattern> = [] }
@@ -28,6 +30,7 @@ pub fn known_glob(g: str) -> bool {
     // Every brace multiplies the ways that a path can match.
     let ways: u64 = 1u64
     let parts: u64 = 1u64
+    let opened: u64 = 0u64
     let i: u64 = 0u64
     while i < b.len {
         let c: u8 = b[i]
@@ -36,10 +39,10 @@ pub fn known_glob(g: str) -> bool {
             if i == b.len || !special(b[i]) { return false }
             i += 1u64
         }
-        else if c == '{' { if open { return false }; open = true; parts = 1u64 }
+        else if c == '{' { opened += 1u64; if open || opened > 64u64 { return false }; open = true; parts = 1u64 }
         else if c == ',' { parts += 1u64 }
         else if c == '}' { if !open { return false }; open = false; ways *= parts; if ways > 64u64 { return false } }
-        else if c == '(' || c == ')' || c == '[' || c == ']' || c == '|' || c == '^' || c == '$' || c < 32u8 { return false }
+        else if c == '(' || c == ')' || c == '[' || c == ']' || c == '|' || c == '^' || c == '$' || c < 32u8 || c == 127u8 { return false }
     }
     !open && b.len > 0u64
 }
@@ -92,7 +95,34 @@ pub fn Pattern.of(g: str, base: Option<std.bytes.Bytes>) -> Pattern {
     }
     // fclones puts a `$` at the end, and may take it for a plain one.
     re.push_byte('$')
-    Pattern { ways, fixed: fixed_start(re.view_of()) }
+    let led: u64 = 0u64
+    let lead: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let same: bool = true
+        for w in ways { if led == w.len() || w[led].kind != LETTER || w[led].letter != ways[0u64][led].letter { same = false; break } }
+        if !same { break }
+        push_letter(mut lead, ways[0u64][led].letter)
+        led += 1u64
+    }
+    let must: Vec<std.bytes.Bytes> = []
+    for w in ways {
+        let best: std.bytes.Bytes = std.bytes.Bytes.new()
+        let run: std.bytes.Bytes = std.bytes.Bytes.new()
+        for k in led..w.len() {
+            if w[k].kind == LETTER { push_letter(mut run, w[k].letter) } else { run.clear() }
+            if run.len() > best.len() { best = run.clone() }
+        }
+        must.push(best)
+    }
+    Pattern { ways, fixed: fixed_start(re.view_of()), lead, led, must }
+}
+
+/// The bytes of what `next_letter` read.
+priv fn push_letter(mut out: std.bytes.Bytes, c: u32) {
+    if c > 0xFF_FFFFu32 { out.push_byte((c >> 24u32).to_u8()) }
+    if c > 0xFFFFu32 { out.push_byte(((c >> 16u32) & 0xFFu32).to_u8()) }
+    if c > 0xFFu32 { out.push_byte(((c >> 8u32) & 0xFFu32).to_u8()) }
+    out.push_byte((c & 0xFFu32).to_u8())
 }
 
 /// Adds the character at `b[at]` as it is, and goes on to the next one.
@@ -191,7 +221,13 @@ pub fn Pattern.too_long(p: Pattern) -> bool {
 }
 
 pub fn Pattern.matches(p: Pattern, s: [u8], start: bool) -> bool {
-    for w in p.ways { if fits(w.view_of(), s, start) { return true } }
+    if !std.bytes.starts_with(s, p.lead.view_of()) { return false }
+    let rest: [u8] = s[p.lead.len()..s.len]
+    for i in 0..p.ways.len() {
+        if !holds(rest, p.must[i].view_of()) { continue }
+        let w: [Step] = p.ways[i].view_of()
+        if fits(w[p.led..w.len], rest, start) { return true }
+    }
     false
 }
 

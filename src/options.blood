@@ -54,6 +54,8 @@ priv fn parse_count(name: str, text: str) -> u64 fails { Fault } {
 /// rounding of fclones, which calculates in floating point. Nothing from 2^43 bytes on.
 pub fn parse_size(text: str) -> Option<u64> {
     let b: [u8] = text
+    // fclones knows white space outside ASCII.
+    for k in 0..b.len { if b[k] >= 128u8 { return .None } }
     let i: u64 = 0u64
     while i < b.len && b[i] >= '0' && b[i] <= '9' { i += 1u64 }
     if i == 0u64 { return .None }
@@ -254,6 +256,10 @@ pub fn parse(args: Vec<std.bytes.Bytes>) -> Options fails { Fault } {
 
 /// The arguments for fclones: without the options that only bclones has.
 pub fn for_fclones(args: Vec<std.bytes.Bytes>) -> Vec<std.bytes.Bytes> {
+    // Other commands are fclones' own.
+    let at: u64 = 0u64
+    while at < args.len() && (std.bytes.eq(args[at].view_of(), b"-q") || std.bytes.eq(args[at].view_of(), b"--quiet") || std.bytes.starts_with(args[at].view_of(), b"--progress=")) { at += 1u64 }
+    if at == args.len() || !std.bytes.eq(args[at].view_of(), b"group") { return args.clone() }
     let out: Vec<std.bytes.Bytes> = []
     let quiet: bool = false
     let before: bool = false

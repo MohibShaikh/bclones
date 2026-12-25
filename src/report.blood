@@ -9,19 +9,36 @@ pub fn push_escaped(mut out: std.bytes.Bytes, text: [u8]) {
     let i: u64 = 0u64
     while i < text.len {
         let b: u8 = text[i]
-        let n: u64 = if b < 128u8 { 1u64 } else if b >= 0xF0u8 { 4u64 } else if b >= 0xE0u8 { 3u64 } else { 2u64 }
-        if b == '\\' { out.push_str("\\\\") }
-        else if b == '\n' { out.push_str("\\n") }
-        else if b == '\r' { out.push_str("\\r") }
-        else if b == '\t' { out.push_str("\\t") }
-        else if b < 32u8 || b == 127u8 || i + n > text.len || !std.bytes.is_valid_utf8(text[i..(i + n)]) {
-            out.push_str("\\x")
-            out.push_hex(b.to_u64(), 2u64, std.enc.Case.Upper)
-            n = 1u64
-        }
-        else { out.push_bytes(text[i..(i + n)]) }
-        i += n
+        let n: u64 = if b < 0xC2u8 || b > 0xF4u8 { 1u64 } else if b >= 0xF0u8 { 4u64 } else if b >= 0xE0u8 { 3u64 } else { 2u64 }
+        if n > 1u64 && i + n <= text.len && std.bytes.is_valid_utf8(text[i..(i + n)]) { out.push_bytes(text[i..(i + n)]); i += n; continue }
+        // Like the crate stfu8, everything up to the byte that didn't fit. If less were escaped, fclones
+        // could take the rest for white space at the end of a line, and so read another name.
+        let k: u64 = 1u64
+        while k < n && i + k < text.len && fits_utf8(b, k, text[i + k]) { k += 1u64 }
+        let e: u64 = if n == 1u64 { i + 1u64 } else { std.num.min(i + k + 1u64, text.len) }
+        for q in i..e { push_byte_escaped(mut out, text[q]) }
+        i = e
     }
+}
+
+/// Whether `c` can be byte `k` of a character of UTF-8 that starts with `first`.
+priv fn fits_utf8(first: u8, k: u64, c: u8) -> bool {
+    if k == 1u64 {
+        if first == 0xE0u8 { return c >= 0xA0u8 && c <= 0xBFu8 }
+        if first == 0xEDu8 { return c >= 0x80u8 && c <= 0x9Fu8 }
+        if first == 0xF0u8 { return c >= 0x90u8 && c <= 0xBFu8 }
+        if first == 0xF4u8 { return c >= 0x80u8 && c <= 0x8Fu8 }
+    }
+    c >= 0x80u8 && c <= 0xBFu8
+}
+
+priv fn push_byte_escaped(mut out: std.bytes.Bytes, b: u8) {
+    if b == '\\' { out.push_str("\\\\") }
+    else if b == '\n' { out.push_str("\\n") }
+    else if b == '\r' { out.push_str("\\r") }
+    else if b == '\t' { out.push_str("\\t") }
+    else if b >= 32u8 && b < 127u8 { out.push_byte(b) }
+    else { out.push_str("\\x"); out.push_hex(b.to_u64(), 2u64, std.enc.Case.Upper) }
 }
 
 /// `1234567` as `1.2 MB`: decimal units, one digit after the point.

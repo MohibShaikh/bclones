@@ -27,9 +27,9 @@ If there is no fclones on your `PATH`, bclones says so and does nothing.
 These patterns go to fclones:
 
 - empty ones, and those with `[ ]`, `( )`, <code>&#124;</code>, `^`, `$` or a control character
-- braces in braces, braces that don't close, and braces that stand for more than 64 patterns
+- braces in braces, braces that don't close, more than 64 of them, and braces that stand for more than 64 patterns
 - a `\` before anything but `* ? { } [ ] ( ) , ! \`
-- those with more than 60 characters after the first sign with a meaning
+- those with more than 60 characters, counted from the first `*` or `?` on
 - `--path`, if the pattern or the current folder has letters outside ASCII
 - `--exclude`, if the name of the current folder isn't valid UTF-8 or has a replacement character
 
@@ -47,7 +47,7 @@ They mean what they mean in fclones. `*` and `?` stop at a slash, and `**` doesn
 - The order of groups with the same file size. It follows the hashes. The order of files within a group is the same, so `fclones remove` keeps the same ones.
 - fclones drops an ignore file whose rules are too many for its regular expressions, tens of thousands of them. bclones applies it.
 - With `--stdin`, fclones takes a blank line for the current folder. bclones skips it. fclones crashes on a path that isn't valid UTF-8, and bclones reads it.
-- Sizes from 8 TiB on go to fclones.
+- Sizes from about 8 TB on go to fclones.
 - bclones prints one line to standard error where fclones prints eight. It has `-q` after `group` too.
 - `--threads` takes a number, not the names of devices. fclones answers the rest.
 - `--cache` keeps its hashes in `~/.cache/bclones`, about 80 bytes for each file. You can delete that folder at any time.
