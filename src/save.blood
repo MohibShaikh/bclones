@@ -1,4 +1,4 @@
-/// `bclones save`: equal files inside `node_modules` folders share one copy on disk, by hard links,
+/// `bclones save`: equal files of packages share one copy on disk, by hard links,
 /// as pnpm does. A preview unless `--apply` is given. `bclones undo` takes the last one back.
 ///
 /// The rules that keep files safe:
@@ -44,7 +44,7 @@ pub shareable extern service Sys {
     fn stopping() -> i32 = "bclones_stopping";
 }
 
-pub const SAVE_HELP: str = "bclones save: free disk space taken by equal files in node_modules folders\n\nusage: bclones save [--apply] [--json] [--top N] PATH...\n\n      --apply      do it. Without this, save only says what it could free\n      --json       one JSON object, also for errors\n      --top N      number of projects to list (default 10)\n      --cache      remember hashes. Bytes are compared before a change anyway\n  -t, --threads N  number of threads\n\nEqual package files become hard links to one copy, after every byte is compared.\n\nLeft alone:\n  files with another owner, other permissions or other attributes\n  files that also have a name outside PATH, such as those in the store of pnpm or bun\n  projects that patch packages, and repositories that keep node_modules files in git\n  tool caches, build outputs such as .next, and folders on another file system\n\nKnow this:\n  An edit made in place to a shared file shows up in every project that shares it.\n  That includes install scripts that rewrite files, and anything in a container that\n  can write to a mounted project. Don't share projects that shouldn't trust each other.\n  A shared file has one modification time and one set of permissions, so some files\n  get another date, and a chmod reaches all of them.\n  A program that has a file open while save replaces it goes on with the old one.\n\nCtrl-C stops it between two files. bclones undo takes back what was done.\n\nexit status: 0 done, 1 done in part or the answer was lost, 2 nothing done\n"
+pub const SAVE_HELP: str = "bclones save: free disk space taken by equal package files\n\nusage: bclones save [--apply] [--json] [--top N] PATH...\n\n      --apply      do it. Without this, save only says what it could free\n      --json       one JSON object, also for errors\n      --top N      number of projects to list (default 10)\n      --cache      remember hashes. Bytes are compared before a change anyway\n  -t, --threads N  number of threads\n\nEqual files in node_modules folders, and in the site-packages of Python environments\nthat have a pyvenv.cfg beside lib, become hard links to one copy, after every byte is compared.\n\nLeft alone:\n  files with another owner, other permissions or other attributes\n  files that also have a name outside PATH, such as those in the store of pnpm, bun or uv\n  projects that patch packages, and repositories that keep package files in git\n  tool caches, build outputs such as .next, folders without write permission, and\n  folders on another file system\n  in site-packages, what Python's tools write in place: .pth files, _virtualenv.py\n  and the like\n\nKnow this:\n  An edit made in place to a shared file shows up in every project that shares it.\n  So does what a package writes into its own files while it runs.\n  That includes install scripts that rewrite files, and anything in a container that\n  can write to a mounted project. Don't share projects that shouldn't trust each other.\n  A shared file has one modification time and one set of permissions, so some files\n  get another date, and a chmod reaches all of them.\n  Python compiles a module anew when its date changed. Where it can't write the result,\n  as in an environment made read-only later, it does so at every start.\n  A program that has a file open while save replaces it goes on with the old one.\n\nCtrl-C stops it between two files. bclones undo takes back what was done.\n\nexit status: 0 done, 1 done in part or the answer was lost, 2 nothing done\n"
 
 pub const UNDO_HELP: str = "bclones undo: take back the last save or delete\n\nusage: bclones undo [--json] [--forget]\n\n      --json     one JSON object, also for errors\n      --forget   put the log away, and leave everything as it is now\n\nAfter a save, files get their own copies again. After a delete, bclones makes the\ndeleted files again from the ones that you kept, if those still have the same content.\nRun it again to undo what was done before that. It needs the freed space to be free.\n\nexit status: 0 all back, 1 not all or the answer was lost, 2 nothing done\n"
 
@@ -731,7 +731,7 @@ pub fn save_main(args: Vec<std.bytes.Bytes>) -> u8
         push_json_left(mut out, l.left, o.top)
         push_json_stays(mut out, p)
         out.push_str(",\"unread\":$unread,\"undo\":${if undo { "\"bclones undo\"" } else { "null" }}}\n")
-    } else if p.acts.len() == 0u64 { out.push_str("Nothing to free: no equal package files that take space twice.\n"); push_left(mut out, l.left, o.top) }
+    } else if p.acts.len() == 0u64 { out.push_str("Nothing to free: no equal package files that save can share.\n"); push_stays(mut out, p); push_left(mut out, l.left, o.top) }
     else {
         out.push_str("Freed ${human(total.bytes)}: ")
         push_commas(mut out, total.files)
@@ -758,9 +758,8 @@ priv fn now(path: [u8], e: Entry, mut m: Buffers) -> Now needs { std.os.Libc } {
     // costs nothing, because undo only gives a file a copy of itself.
     if code == 0i32 { return if m.stx.ino == e.keep_ino && m.stx.nlink > 1u32 && (m.stx.mode & 0xF000u16) == 0x8000u16 { Now.Shared } else { Now.Other } }
     if code != std.os.ENOENT && code != std.os.ENOTDIR { return Now.Unknown { code } }
-    // An install removes files, but their `node_modules` stays. Without it, they went elsewhere.
-    let project: u64 = project_len(path)
-    let modules: [u8] = path[0u64..std.num.min(project + 13u64, path.len)]
+    // An install removes files, but the folder of packages stays. Without it, they went elsewhere.
+    let modules: [u8] = installed_in(path)
     if (try { lstat(modules, mut m.stx)?; true } catch { _ => false }) { Now.Other } else { Now.Moved }
 }
 

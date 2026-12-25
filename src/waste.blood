@@ -1,7 +1,8 @@
-/// `bclones waste`: how much space equal files inside `node_modules` folders take. It only reads.
+/// `bclones waste`: how much space equal files of packages take: in `node_modules` folders and
+/// Python environments. It only reads.
 namespace bclones
 
-pub const WASTE_HELP: str = "bclones waste: show how much space equal files in node_modules folders take\n\nusage: bclones waste [--json] [--top N] PATH...\n\n      --json       one JSON object, also for errors\n      --top N      number of projects to list (default 10)\n      --cache      remember hashes, and trust those from earlier runs\n  -t, --threads N  number of threads\n\nIt changes nothing. Of files with the same content, all but one count as waste. Hard\nlinks to one file count once. A file that also has a name outside these folders,\nsuch as in the store of pnpm, never counts, because deleting it frees nothing.\nFiles that several projects share as hard links count for one of them, and deleting\nthat one alone doesn't free them. Other file systems below PATH are skipped.\n\nexit status: 0 done, 2 nothing done. What couldn't be read is on standard error.\n"
+pub const WASTE_HELP: str = "bclones waste: show how much space equal package files take\n\nusage: bclones waste [--json] [--top N] PATH...\n\n      --json       one JSON object, also for errors\n      --top N      number of projects to list (default 10)\n      --cache      remember hashes, and trust those from earlier runs\n  -t, --threads N  number of threads\n\nIt looks into node_modules folders, and into the site-packages of Python environments\nthat have a pyvenv.cfg. It changes nothing. Of files with the same content, all but one count as waste. Hard\nlinks to one file count once. A file that also has a name outside these folders,\nsuch as in the store of pnpm, never counts, because deleting it frees nothing.\nFiles that several projects share as hard links count for one of them, and deleting\nthat one alone doesn't free them. Other file systems below PATH are skipped.\n\nexit status: 0 done, 2 nothing done. What couldn't be read is on standard error.\n"
 
 /// `apply` is for `save` alone.
 pub struct WasteOptions { paths: Vec<std.bytes.Bytes> = [], apply: bool = false, json: bool = false, cache: bool = false, top: u64 = 10u64, threads: u64 = 0u64 }
@@ -62,19 +63,86 @@ priv struct Project { path: std.bytes.Bytes, bytes: u64, files: u64, tied: u64 =
 
 priv struct Waste { bytes: u64, files: u64, projects: Vec<Project> }
 
-/// Length of the part of `path` before its first `/node_modules`.
+/// Whether a folder of this name is where a package manager puts packages.
+pub fn package_folder(name: [u8]) -> bool { std.bytes.eq(name, b"node_modules") || std.bytes.eq(name, b"site-packages") }
+
+priv fn last_part(path: [u8]) -> [u8] { path[split_leaf(path).0..path.len] }
+
+/// Whether `dir` looks like `lib/python3.12`, where Python has its `site-packages`. A folder of that
+/// name elsewhere is just a folder.
+pub fn python_library(dir: [u8]) -> bool {
+    let name: [u8] = last_part(dir)
+    let lib: [u8] = last_part(above(dir))
+    (std.bytes.starts_with(name, b"python") || std.bytes.starts_with(name, b"pypy")) && (std.bytes.eq(lib, b"lib") || std.bytes.eq(lib, b"lib64"))
+}
+
+/// Whether the part of `path` from `at` to `e` is a folder of packages, going by the names alone.
+priv fn packages_at(path: [u8], at: u64, e: u64) -> bool {
+    at > 0u64 && (std.bytes.eq(path[at..e], b"node_modules") || (std.bytes.eq(path[at..e], b"site-packages") && python_library(path[0u64..(at - 1u64)])))
+}
+
+/// Length of the part of `path` before its first folder of packages, without the slash.
 pub fn project_len(path: [u8]) -> u64 {
-    let i: u64 = 0u64
-    while i + 13u64 <= path.len {
-        if path[i] == '/' && std.bytes.eq(path[i..(i + 13u64)], b"/node_modules") && (i + 13u64 == path.len || path[i + 13u64] == '/') { return i }
-        i += 1u64
+    let at: u64 = 0u64
+    while at < path.len {
+        let e: u64 = std.num.min(std.bytes.find_byte(path, at, path.len, '/'), path.len)
+        if packages_at(path, at, e) { return at - 1u64 }
+        at = e + 1u64
     }
     path.len
 }
 
-/// The project that a package file belongs to. What a build made belongs to the project around it.
+/// The folder of packages that `path` was installed into: the last `site-packages`, or else the first
+/// `node_modules`, because an install can remove those further in.
+pub fn installed_in(path: [u8]) -> [u8] {
+    let n: u64 = 0u64
+    let python: bool = false
+    let at: u64 = 0u64
+    while at < path.len {
+        let e: u64 = std.num.min(std.bytes.find_byte(path, at, path.len, '/'), path.len)
+        if packages_at(path, at, e) {
+            if path[at] == 's' { n = e; python = true } else if n == 0u64 { n = e }
+        }
+        at = e + 1u64
+    }
+    path[0u64..(if n > 0u64 { n } else { path.len })]
+}
+
+/// Whether `dir`, such as `.venv/lib/python3.12`, is in a Python environment of a project. The
+/// `site-packages` of a whole Python, of conda or of the system belong to everybody.
+pub fn in_environment(dir: [u8]) -> bool needs { std.os.Libc } {
+    if !python_library(dir) { return false }
+    let f: std.bytes.Bytes = copy_bytes(above(above(dir)))
+    f.push_str("/pyvenv.cfg")
+    let stx: std.os.StatxBuf = std.os.zero_statx()
+    try { lstat(f.view_of(), mut stx)?; (stx.mode & 0xF000u16) == 0x8000u16 } catch { std.os.Errno { .. } => false }
+}
+
+/// Length of the part of `path` before the folder of packages of a project that it is or is in, or
+/// all of it if there is none.
+priv fn before_packages(path: [u8]) -> u64 needs { std.os.Libc } {
+    let at: u64 = 0u64
+    while at < path.len {
+        let e: u64 = std.num.min(std.bytes.find_byte(path, at, path.len, '/'), path.len)
+        if packages_at(path, at, e) && (path[at] == 'n' || in_environment(path[0u64..(at - 1u64)])) { return at - 1u64 }
+        at = e + 1u64
+    }
+    path.len
+}
+
+priv fn environment_name(name: [u8]) -> bool { std.bytes.eq(name, b".venv") || std.bytes.eq(name, b"venv") || std.bytes.eq(name, b".env") || std.bytes.eq(name, b"env") }
+
+/// The project that a package file belongs to. What a build made belongs to the project around it,
+/// and so does a Python environment with one of the usual names.
 pub fn owner_of(path: [u8]) -> [u8] {
-    path[0u64..std.num.max(before_build(path[0u64..project_len(path)]), 1u64)]
+    let n: u64 = project_len(path)
+    let p: [u8] = path[0u64..n]
+    if n < path.len && path[n + 1u64] == 's' {
+        p = above(above(p))
+        while environment_name(last_part(p)) { p = above(p) }
+    }
+    p = p[0u64..before_build(p)]
+    if p.len == 0u64 { path[0u64..1u64] } else { p }
 }
 
 /// `path` without its last part.
@@ -175,16 +243,52 @@ priv fn print_some(w: [u8]) -> u64 needs { std.os.Libc } {
     lines
 }
 
-/// What a search of `node_modules` folders found.
+/// What a search for packages found.
 pub struct Looked { outs: Vec<ScanOut>, files: Vec<FileRec>, found: Found, left: Vec<Left>, warnings: std.bytes.Bytes, threads: u64, uses: Vec<Use>, single: bool }
+
+/// Whether a folder between the packages and `path` has one of these names in it.
+priv fn between(path: [u8], before: u64, names: Vec<str>) -> bool needs { std.os.Libc } {
+    let stx: std.os.StatxBuf = std.os.zero_statx()
+    let f: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = path.len
+    while n > before {
+        for name in names {
+            join_into(mut f, path[0u64..n], name)
+            if (try { lstat(f.view_of(), mut stx)?; true } catch { std.os.Errno { .. } => false }) { return true }
+        }
+        n = above(path[0u64..n]).len
+    }
+    false
+}
+
+/// The same that `scan_dir` looks for on its way down.
+priv fn inner_repository(path: [u8], before: u64) -> bool needs { std.os.Libc } { between(path, before, [".git"]) }
+priv fn inner_cache(path: [u8], before: u64) -> bool needs { std.os.Libc } { between(path, before, [".yarn-metadata.json", ".yarn-tarball.tgz"]) }
+
+/// Whether a path is in a folder where package managers keep what they install from. Poetry has its
+/// environments in there too, and those are like any other.
+priv fn in_store(path: [u8]) -> bool {
+    let at: u64 = 0u64
+    let found: bool = false
+    while at < path.len {
+        let e: u64 = std.num.min(std.bytes.find_byte(path, at, path.len, '/'), path.len)
+        if store_name(path[at..e]) { found = true }
+        if found && std.bytes.eq(path[at..e], b"virtualenvs") { return false }
+        at = e + 1u64
+    }
+    found
+}
 
 /// Whether `p` is a project itself, and not a folder of projects.
 priv fn is_project(p: [u8]) -> bool needs { std.os.Libc } {
-    if project_len(p) < p.len { return true }
+    if before_packages(p) < p.len { return true }
     let stx: std.os.StatxBuf = std.os.zero_statx()
-    let f: std.bytes.Bytes = copy_bytes(p)
-    f.push_str("/package.json")
-    try { lstat(f.view_of(), mut stx)?; true } catch { std.os.Errno { .. } => false }
+    let f: std.bytes.Bytes = std.bytes.Bytes.new()
+    for name in ["package.json", "pyproject.toml", "setup.py", "requirements.txt", "pyvenv.cfg"] {
+        join_into(mut f, p, name)
+        if (try { lstat(f.view_of(), mut stx)?; true } catch { std.os.Errno { .. } => false }) { return true }
+    }
+    false
 }
 
 priv const HINT: str = "This is one project. To compare it with others, give the folder that holds them."
@@ -266,11 +370,14 @@ pub fn look(o: WasteOptions, share: bool) -> Result<Looked, str>
             for k in 0..jobs.len() {
                 if share && jobs[k].dev == stx_dev(stx) && jobs[k].mount != mount { w.push_str("bclones: these paths are on two mounts of one file system, so the same file could count twice. Use one of them\n") }
             }
-            let inside: bool = project_len(p.view_of()) < n
+            let before: u64 = before_packages(p.view_of())
+            let inside: bool = before < n
             // The project may start above the folder that was named.
-            let why: u8 = if share { why_above(p.view_range(0u64, project_len(p.view_of()))) } else { FREE }
-            if share && inside && in_cache(p.view_range(project_len(p.view_of()), n)) { why = CACHE }
-            if share && why == FREE && before_build(p.view_range(0u64, project_len(p.view_of()))) < project_len(p.view_of()) { why = BUILT }
+            let why: u8 = if share { why_above(p.view_range(0u64, before)) } else { FREE }
+            if share && inside && (in_cache(p.view_range(before, n)) || inner_cache(p.view_of(), before)) { why = CACHE }
+            if share && why == FREE && inside && inner_repository(p.view_of(), before) { why = TRACKED }
+            if share && why == FREE && in_store(p.view_range(0u64, before)) { why = CACHE }
+            if share && why == FREE && before_build(p.view_range(0u64, before)) < before { why = BUILT }
             if o.paths.len() == 1u64 { single = is_project(p.view_of()) }
             if inside && why != FREE { left.push(Left { path: p, why }); continue }
             jobs.push(Job { path: p, base: n, depth: 0u32, root: i.to_u32(), dev: stx_dev(stx), pkg: if inside { INSIDE } else { OUTSIDE }, why, mount })
@@ -323,7 +430,7 @@ pub fn waste_main(args: Vec<std.bytes.Bytes>) -> u8
         push_projects(mut out, p, o.top)
         push_uses(mut out, looked.uses, o.top)
         push_hint(mut out, looked.single)
-        out.push_str("\nNothing was changed. To get space back, delete the node_modules folders of projects that\nyou don't use now, or see what bclones save can do.\n")
+        out.push_str("\nNothing was changed. To get space back, delete the node_modules or .venv folders of projects\nthat you don't use now, or see what bclones save can do.\n")
     }
     say(out)
 }

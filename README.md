@@ -22,20 +22,20 @@ $ bclones undo
 
 The preview is from my laptop, with other names. The Next.js bars in the graph are a real save and undo.
 
-`save` is a preview until you add `--apply`. Then equal files in `node_modules` folders become hard links to one copy, as in pnpm. It compares every byte first, writes an undo log before it touches a file, waits until the copy that stays is on the disk, and never touches files outside `node_modules`. `bclones waste` counts all copies, also those that `save` leaves alone, and warns when other projects link into a `node_modules` folder that you might delete.
+`save` is a preview until you add `--apply`. Then equal files in `node_modules` folders and Python environments become hard links to one copy, as in pnpm and uv. It compares every byte first, writes an undo log before it touches a file, waits until the copy that stays is on the disk, and never touches files outside these folders. `bclones waste` counts all copies, also those that `save` leaves alone, and warns when other projects link into a folder of packages that you might delete.
 
-**Already on [fclones](https://github.com/pkolaczk/fclones)?** bclones works next to it. `bclones group` takes its options and writes its reports, so `alias fclones=bclones` keeps working, and bclones hands over what it doesn't do itself. New here are `folders`, `delete`, `waste`, `save` with its rules for `node_modules`, and `undo`. To remove, move or link single files from a report, you still need fclones. [How they fit together](docs/fclones.md)
+**Already on [fclones](https://github.com/pkolaczk/fclones)?** bclones works next to it. `bclones group` takes its options and writes its reports, so `alias fclones=bclones` keeps working, and bclones hands over what it doesn't do itself. New here are `folders`, `delete`, `waste`, `save` with its rules for packages, and `undo`. To remove, move or link single files from a report, you still need fclones. [How they fit together](docs/fclones.md)
 
 ## Know this before `--apply`
 
-- **A write in place reaches every project that shares the file.** Package managers replace files, so installs are safe. Some install scripts rewrite files, and so can you in an editor. Run `bclones undo` before you edit packages by hand.
+- **A write in place reaches every project that shares the file.** Package managers replace files, so installs are safe. pip does too. Some install scripts rewrite files, some packages write into their own files while they run, and so can you in an editor. Run `bclones undo` before you edit packages by hand.
 - **Don't share projects that shouldn't trust each other.** Code in a container with one project mounted could change the packages of the others.
-- **A shared file has one modification time and one set of permissions.** So some files get another date, which build caches and backups may notice, and a `chmod` reaches all projects.
+- **A shared file has one modification time and one set of permissions.** So some files get another date, which build caches and backups may notice, and a `chmod` reaches all projects. Python compiles such modules again at the next start, and at every start if it can't write to the environment.
 - **Stop dev servers and installs first.** A program that has a file open goes on with the old one, and what it writes there is lost.
 - **`undo` needs the freed space again.** It takes back the last save, and then the one before. Files that an install replaced meanwhile stay as they are.
-- **`save` leaves some things alone:** projects that patch their packages, repositories with `node_modules` in git, the stores and caches of package managers, tool caches, build outputs such as `.next`, and files whose owner, permissions or labels differ. It lists the patched projects, those in git and the build outputs, and says how much more is there twice but has to stay. It also stops on overlay file systems, as in container images, where sharing costs space.
+- **`save` leaves some things alone:** JavaScript projects that patch their packages, repositories with their packages in git, the stores and caches of package managers, tool caches, build outputs such as `.next`, a Python that isn't a virtual environment, the files in `site-packages` that Python's own tools rewrite, such as `.pth` files and `_virtualenv.py`, and files whose owner, permissions or labels differ. It lists the patched projects, those in git and the build outputs, and says how much more is there twice but has to stay. It can't tell whether you edited a Python package by hand. Only files that are still equal get shared. It also stops on overlay file systems, as in container images, where sharing costs space.
 
-If you don't need a project now, deleting its `node_modules` frees more.
+If you don't need a project now, deleting its `node_modules` or `.venv` frees more.
 
 ## Whole folders
 

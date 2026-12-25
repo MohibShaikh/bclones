@@ -2,6 +2,7 @@
 
 ## Space
 
+- **Two Python environments** with numpy and requests, measured with `du`: 162 MB before `save`, 101 MB after. An upgrade of requests in one left the other as it was, and `undo` gave all files their own copies again.
 - **All node_modules folders on my laptop.** `du` counts 38.0 GB in the project folders of one developer, on 25 December 2026. `bclones save` says that up to 21.5 GB of it can be freed. This is a preview, not a save. Part of it is in old projects, where deleting `node_modules` frees more.
 - **Three copies of a Next.js project.** Measured with `du` before and after `save --apply`, and after `undo`. In between, one copy had a build and an install, so the last number is a little lower.
 

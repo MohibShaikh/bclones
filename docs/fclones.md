@@ -1,6 +1,6 @@
 # Using bclones with fclones
 
-`bclones folders` finds whole folders that are copies, which fclones doesn't do. bclones changes files only with `save`, in `node_modules` folders, and with `delete`, in a folder that you name. To work through a report, use fclones, which reads the reports of bclones:
+`bclones folders` finds whole folders that are copies, which fclones doesn't do. bclones changes files only with `save`, in `node_modules` folders and Python environments, and with `delete`, in a folder that you name. To work through a report, use fclones, which reads the reports of bclones:
 
 ```sh
 bclones group ~/Pictures > report.txt

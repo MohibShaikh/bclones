@@ -57,6 +57,42 @@ def left_alone():
     def worktree(q): os.makedirs(q + "-main"); G(q + "-main", "init"); put(q + "-main/node_modules/src.js", b"source"); G(q + "-main", "add", "-Af"); G(q + "-main", "commit", "-m", "x"); shutil.move(q + "/package.json", T + "/pj"); os.rmdir(q); G(q + "-main", "worktree", "add", q); shutil.move(T + "/pj", q + "/package.json"); shutil.rmtree(q + "-main/node_modules")
     mono("a worktree", worktree)
     d = new(); G(d, "init"); put(d + "/.gitignore", b"node_modules\n"); G(d, "add", "-A"); x, y = pair(d); run(d, "save", "--apply", d); ok(shared(x, y), "an ordinary repository was left alone")
+def python():
+    SP = "lib/python3.12/site-packages"
+    def two(envs=(".venv", ".venv"), cfg=True):
+        d = new(); fs = [put(f"{d}/{p}/{v}/{SP}/k/x.py") for p, v in zip("ab", envs)]
+        for p, v in zip("ab", envs):
+            if cfg: put(f"{d}/{p}/{v}/pyvenv.cfg", b"home = /usr/bin")
+        return d, *fs
+    d, x, y = two(); lists = [[put(f"{d}/{p}/.venv/{SP}/{n}") for p in "ab"] for n in ("a.pth", "b.egg-link", ".lock", "k/.cache/z")]; before = snap(d, True, True); w, j = js(run(d, "waste", "--json", d)), js(run(d, "save", "--json", d)); ok({p["path"] for p in w["projects"]} <= {d + "/a", d + "/b"} and j["files"] == 1, f"python: {w} {j}")
+    run(d, "save", "--apply", d); ok(shared(x, y) and not any(shared(*l) for l in lists), "python: the wrong files are shared"); ok(js(run(d, "undo", "--json")).get("complete") is True and snap(d, True, True) == before, "python: undo")
+    d, x, y = two(("env", "my-env")); ok(js(run(d, "waste", "--json", d))["projects"][0]["path"] in (d + "/a", d + "/b/my-env"), "python: names of environments"); run(d, "save", "--apply", f"{d}/a/env/{SP}", f"{d}/b/my-env/{SP}/k"); ok(shared(x, y), "python: folders that were named directly")
+    d, x, y = two(cfg=False); w = js(run(d, "waste", "--json", d)); run(d, "save", "--apply", d); run(d, "save", "--apply", *(f"{d}/{p}/.venv/{SP}" for p in "ab")); ok(not shared(x, y) and w["files"] == 0, "python: the packages of a whole Python were shared")
+    d, x, y = two(); u, v = put(f"{d}/a/.venv/{SP}/js/node_modules/k/i"), put(f"{d}/b/node_modules/k/i"); run(d, "save", "--apply", d); ok(shared(x, u) and shared(x, v) and shared(x, y), "python: node_modules beside and inside")
+    d, x, y = two(); u, v = pair(d); G = lambda *a: sp.run(["git", "-C", d + "/a", *a], check=True, capture_output=True, env={**os.environ, "HOME": T}); G("init"); G("add", "-Af", ".venv"); j = js(run(d, "save", "--apply", "--json", d)); ok(not shared(x, y) and j["left_alone_count"] >= 1, "python: an environment in git")
+    d, x, y = two(); run(d, "save", "--apply", d); os.rename(d + "/a", d + "/a2"); os.rename(d + "/b", d + "/b2"); p = run(d, "undo"); ok(p.returncode == 1 and logs(d), "python: moved projects count as done"); os.rename(d + "/a2", d + "/a"); os.rename(d + "/b2", d + "/b"); ok(run(d, "undo").returncode == 0 and not shared(x, y), "python: undo after moving back")
+def python_audited():
+    """Findings of the audit of Python environments."""
+    SP = "lib/python3.13/site-packages"; both = lambda d, k, at="{p}/.venv", ps="ab", cfg=True, data=SAME: [cfg and put(f"{d}/{at.format(p=p)}/pyvenv.cfg", b"home") and None or put(f"{d}/{at.format(p=p)}/{SP}/{k}", data) for p in ps]
+    save = lambda d, *a: js(run(d, "save", "--apply", "--json", *(a or [d]))); G = lambda q, *a: sp.run(["git", "-C", q, *a], check=True, capture_output=True, env={**os.environ, "HOME": T})
+    d = new(); w = [both(d, k) for k in ("_virtualenv.py", "sitecustomize.py", "usercustomize.py")]; x, y = both(d, "k/a.py"); save(d); ok(shared(x, y) and not any(shared(*f) for f in w), "files that tools write in place")
+    # A folder that is only called site-packages, above the projects.
+    d = new(); fs = both(d, "k/a.py", "site-packages/{p}/.venv", "abc"); w = js(run(d, "waste", "--json", d)); ok({p["path"] for p in w["projects"]} <= {f"{d}/site-packages/{p}" for p in "abc"}, f"names of projects: {w['projects']}"); j = js(run(d, "save", "--json", *(f"{d}/site-packages/{p}/.venv/{SP}" for p in "ab"))); ok(j["files"] == 1 and j["left_alone"] == [], f"a real environment counts as a cache: {j}")
+    save(d); os.unlink(max(fs, key=lambda f: f == fs[0])); [os.rename(f"{d}/site-packages/{p}", f"{d}/site-packages/{p}2") for p in "bc"]; u = run(d, "undo", "--json"); ok(u.returncode == 1 and logs(d), f"moved projects count as done: {u.stdout}")
+    for what, at, arg in (("named directly", "site-packages/{p}/venv", "site-packages/a/venv/" + SP), ("inside a project", "site-packages/{p}/sub/venv", "site-packages/a/sub")):
+        d = new(); x, y = both(d, "k/a.py", at); G(d + "/site-packages/a", "init"); G(d + "/site-packages/a", "add", "-Af"); save(d, f"{d}/{arg}", d + "/site-packages/b"); ok(not shared(x, y), f"files in git, {what}")
+    d = new(); x, y = both(d, "k/a.py", "site-packages/{p}/.next/standalone/venv"); save(d, *(f"{d}/site-packages/{p}/.next/standalone" for p in "ab")); ok(not shared(x, y), "a build output")
+    for cfg in ("file", "folder"):
+        d = new(); fs = [put(f"{d}/{p}/tests/fixtures/site-packages/s.py") for p in "ab"]; [put(f"{d}/{p}/pyvenv.cfg", b"home") if cfg == "file" else os.makedirs(f"{d}/{p}/pyvenv.cfg") for p in "ab"]; save(d); ok(not shared(*fs), "source code in a folder called site-packages")
+        d = new(); fs = [put(f"{d}/{p}/{SP}/s.py") for p in "ab"]; [os.makedirs(f"{d}/{p}/pyvenv.cfg") for p in "ab"]; save(d); ok(not shared(*fs), "a pyvenv.cfg that is a folder")
+    d = new(); x, y = both(d, "repo/sub/m.py"); G(os.path.dirname(os.path.dirname(x)), "init"); save(d, os.path.dirname(x), os.path.dirname(y)); ok(not shared(x, y), "a repository in packages, named further in")
+    d = new(); x, _ = both(d, "js/node_modules/k/i.js"); y = put(d + "/c/node_modules/k/i.js"); put(x.split("/node_modules")[0] + "/package.json", b'{"scripts":{"postinstall":"patch-package"}}'); j = save(d); ok(os.stat(x).st_nlink == 1 and any(l["why"] == "patches packages" for l in j["left_alone"]), f"patched packages inside Python's: {j}")
+    d = new(); x, y = both(d, "k/a.py"); [os.chmod(os.path.dirname(x), 0o555)]; save(d); ok(not shared(x, y), "a read-only environment was shared"); os.chmod(os.path.dirname(x), 0o755)
+    d = new(); os.makedirs(d + "/a/.git/objects"); open(d + "/a/.git/index", "wb").write(b"DIRC" + bytes([0, 0, 0, 4, 0, 0, 0, 1]) + bytes(60) + bytes([0x40, 0, 0, 0])); both(d, "k/a.py"); p = run(d, "save", "--json", d); ok(p.returncode == 0, f"a damaged index: exit {p.returncode} {p.stderr}")
+    d = new(); fs = [put(f"{d}/.cache/x/{p}/node_modules/k/i") for p in "ab"]; j = save(d, d + "/.cache/x"); ok(not shared(*fs) and j["left_alone_count"] > 0, "a store that was named directly"); x, y = both(d, "k/a.py", ".cache/pypoetry/virtualenvs/{p}"); save(d, d + "/.cache/pypoetry/virtualenvs"); ok(shared(x, y), "the environments of Poetry")
+    d = new(); x, y = both(d, "k/a.py"); S = f"{d}/b/.venv/{SP}"; os.symlink(f"{d}/a/.venv/{SP}/k", S + "/other"); put(f"{d}/py/{SP}/pip/x"); os.symlink(f"{d}/py/{SP}/pip", S + "/whole"); os.symlink("lib", d + "/a/.venv/lib64"); os.symlink("../../../lib64/python3.13/site-packages/k", f"{d}/a/.venv/{SP}/self"); os.makedirs(d + "/c/.venv/lib/python3.13"); put(d + "/c/.venv/pyvenv.cfg", b""); os.symlink(f"{d}/a/.venv/{SP}", f"{d}/c/.venv/{SP}"); j = js(run(d, "waste", "--json", d)); ok(j["used_by_others"] == [{"path": d + "/a", "by": d + "/b"}, {"path": d + "/a", "by": d + "/c"}], f"links between environments: {j['used_by_others']}")
+    d = new(); both(d, "k/a.pth"); both(d, "k/a.py"); w, j = js(run(d, "waste", "--json", d)), js(run(d, "save", "--json", d)); ok(w["wasted_bytes"] == j["freeable_bytes"] + sum(j["copies_that_stay"].values()), f"waste and save disagree: {w} {j}"); put(d + "/a/pyproject.toml", b""); ok("hint" in js(run(d, "save", "--json", d + "/a")), "no hint for one Python project")
+    d = new(); x, y = pair(d); os.chmod(y, 0o600); ok("has to stay" in run(d, "save", "--apply", d).stdout, "apply doesn't say what stays")
 def moments():
     for i in (0, 1):
         d = new(); p = pair(d); run(d, "save", "--apply", d, LD_PRELOAD=T + "/worst_moment.so", MODE="keep", KEEP=p[i]); ok(open(p[1 - i], "rb").read() == SAME, "an edit of the kept file reached the other project")
@@ -158,7 +194,7 @@ def answers():
     for a in (["save", "--json", "/nope"], ["save", "--json"], ["save", "--json", "--bad", d], ["undo", "--json"], ["undo", "--json", "x"]): p = run(d, *a); ok(p.returncode == 2 and "error" in js(p), f"no JSON error for {a[:3]}")
     os.makedirs(d + "-s"); os.chmod(d + "-s", 0o555); p = run(d, "save", "--apply", d); ok(p.returncode == 2 and "another" not in p.stderr and "ermission" in p.stderr and not shared(x, y), f"a state folder that can't be written: {p.stderr}"); os.chmod(d + "-s", 0o755)
     d = new(); tree(d, 3, 30); ps = [sp.Popen([B, "save", "--apply", d], env=env(d), stdout=-3, stderr=sp.PIPE, text=True) for _ in range(4)]; e = [p.communicate()[1] for p in ps]; ok(sum(p.returncode == 0 for p in ps) >= 1 and all(p.returncode == 0 or "another bclones" in x for p, x in zip(ps, e)), f"four saves at once: {e}"); ok(not temps(d), "four saves at once: temporary files")
-    d = new(); tree(d, 2, 3); os.chmod(f"{d}/p1/node_modules/pkg0/lib/0", 0o555); before = snap(d); p = run(d, "save", "--apply", d); ok(p.returncode == 1 and snap(d) == before and not temps(d), "a read-only folder"); os.chmod(f"{d}/p1/node_modules/pkg0/lib/0", 0o755)
+    d = new(); tree(d, 2, 3); os.chmod(f"{d}/p1/node_modules/pkg0/lib/0", 0o555); before = snap(d); p = run(d, "save", "--apply", d); ok(p.returncode == 0 and snap(d) == before and not temps(d), "a read-only folder"); os.chmod(f"{d}/p1/node_modules/pkg0/lib/0", 0o755)
 def busy():
     for k in range(6):
         d = new(); tree(d, 8, 40); before = snap(d); names = [p for p in before]; stop, wrote = threading.Event(), {}
@@ -174,7 +210,7 @@ def busy():
 def many():
     d = new(); os.makedirs(d + "/a/node_modules"); [put(f"{d}/{'ab'[i % 2]}/node_modules/{i // 1000}/{i}", b"x") for i in range(130000)]; j = js(run(d, "save", "--apply", "--json", d)); ok(j.get("errors") == 0 and 1 < len({os.stat(p).st_ino for p in glob.glob(d + "/*/node_modules/*/*")}) < 5, f"130,000 equal files: {j.get('errors')} errors")
 try:
-    for f in ([globals()[n] for n in sys.argv[2:]] or [rules, stores, left_alone, moments, power, second, killed, interrupted, damaged, undo, answers, busy, many]):
+    for f in ([globals()[n] for n in sys.argv[2:]] or [rules, stores, left_alone, python, python_audited, moments, power, second, killed, interrupted, damaged, undo, answers, busy, many]):
         t = time.time(); f(); print(f"{f.__name__}: {time.time() - t:.0f} s", file=sys.stderr)
     print(f"{total - fails} of {total} checks passed")
 finally: sp.run(["chmod", "-R", "u+rwX", T]); shutil.rmtree(T)
