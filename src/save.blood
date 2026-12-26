@@ -732,7 +732,8 @@ priv fn tidy_all(dir: str, mut m: Buffers) needs { std.sys.Fs, std.os.Libc, Sys 
         } else {
             let log: Log = read_log(raw.view_of())
             if !log.dirty || log.entries.len() == 0u64 { continue }
-            if tidy(raw.view_of(), log, mut m) > 0u64 { continue }
+            // What it can't decide about now, it couldn't later, when more has changed.
+            let _ = tidy(raw.view_of(), log, mut m)
         }
         let mark: std.bytes.Bytes = std.bytes.Bytes.new()
         frame(mut mark, [TIDY])
@@ -763,12 +764,12 @@ priv fn unedited(e: Entry, s: std.os.StatxBuf, mtime: i64) -> bool { (s.mode & 0
 
 /// What `tidy` does with a file under a temporary name.
 @derive(Copy, Eq)
-priv enum Fate { Drop, Back, Name, Leave }
+priv enum Fate { Drop, Back, Leave }
 
 /// Removes the temporary files of a run that was killed, and puts back what it caught. That run may be long
 /// ago, and people may have edited, replaced or deleted things since. So a file goes only if it is a link or
-/// a copy that nobody needs, and nothing is put back over what somebody did. Answers how many it couldn't
-/// decide about, and says which on standard error.
+/// a copy that nobody needs. Nothing is put back over what somebody edited, or where somebody deleted
+/// something. Answers how many it couldn't decide about, and says which on standard error.
 priv fn tidy(b: [u8], l: Log, mut m: Buffers) -> u64 needs { std.os.Libc, Sys } {
     let stuck: u64 = 0u64
     for i in 0..l.entries.len() {
@@ -782,7 +783,6 @@ priv fn tidy(b: [u8], l: Log, mut m: Buffers) -> u64 needs { std.os.Libc, Sys } 
                 if fate == Fate.Drop { std.os.unlink_bytes_quiet(t.view_of()); continue }
                 let zt: std.bytes.Bytes = zeroed_path(t.view_of())
                 let zp: std.bytes.Bytes = zeroed_path(path)
-                if fate == Fate.Name && Sys.rename_free(zt.view_of(), zp.view_of()) == 0i32 { continue }
                 if fate == Fate.Back && there is .Some(ino) { if (try { put_back(zt.view_of(), zp.view_of(), ino, mut m)?; true } catch { std.os.Errno { .. } => false }) { continue } }
                 stuck += 1u64
                 if stuck > 5u64 { continue }
@@ -803,41 +803,34 @@ priv fn tidy_one(l: Log, e: Entry, t: [u8], path: [u8], undo: bool, mut there: O
     let (ino, links, time) = (m.stx.ino, m.stx.nlink, stx_ctime(m.stx))
     let family: bool = l.kin.time(e.keep_was, ino) is .Some(_)
     // It has other names, so nothing is lost without this one.
-    let link: bool = family && links > 1u32
+    let link: bool = (family || ino == e.ino) && links > 1u32
     let old: bool = ino == e.ino && unedited(e, m.stx, e.mtime)
     let copy: bool = is_copy(l, e, ino)
     let code: i32 = try { lstat(path, mut m.stx)?; 0i32 } catch { std.os.Errno { code } => code }
-    let none: bool = code == std.os.ENOENT
+    if code != 0i32 && code != std.os.ENOENT { return Fate.Leave }
     if code == 0i32 { there = .Some(m.stx.ino) }
     let shared: bool = code == 0i32 && l.kin.time(e.keep_was, m.stx.ino) is .Some(_)
     let first: bool = code == 0i32 && m.stx.ino == e.ino
     let done: bool = code == 0i32 && is_copy(l, e, m.stx.ino)
-    // The change of places gave both files the same time of change. If they still have it, nobody touched
-    // them since, and the rest of the change can be done or taken back as if there had been no stop.
+    // Nobody edited what the stopped run put at `path`, and it has other names or can be made again.
+    let plain: bool = if shared { unedited(e, m.stx, e.keep_mtime) && m.stx.nlink > 1u32 } else { done && unedited(e, m.stx, e.mtime) }
+    // The change of places gave both files the same time of change. If they still have it, an edit is
+    // probably from before the stop. But a chmod of a whole folder does that too.
     let apart: i64 = if stx_ctime(m.stx) > time { stx_ctime(m.stx) - time } else { time - stx_ctime(m.stx) }
     let still: bool = code == 0i32 && apart <= 10_000_000i64
-    // Nobody edited what the stopped run put at `path`, and it has other names or can be made again.
-    let plain: bool = if shared { stx_mtime(m.stx) == e.keep_mtime && m.stx.size == e.size && m.stx.nlink > 1u32 } else { done && unedited(e, m.stx, e.mtime) }
     if !undo {
-        // The places weren't changed yet, or were changed back.
+        // The places weren't changed yet, or were changed back. Or another name still has the old file.
         if link || (first && links > 1u32) { return Fate.Drop }
-        if old {
-            if !shared || same_all(t, path, mut m) { return if code == 0i32 || none { Fate.Drop } else { Fate.Leave } }
-            // The file that took its place was edited: before the stop, or by its owner since then.
-            if still { return Fate.Back }
-            // Other permissions or attributes are its owner's doing.
-            let equal: bool = try { same_bytes(t, path, e.size, mut m)? } catch { std.os.Errno { .. } => false }
-            return if plain && !equal { Fate.Leave } else { Fate.Drop }
-        }
-        return if none { Fate.Name } else if shared && (still || plain) { Fate.Back } else { Fate.Leave }
+        // The old file isn't needed if what has its place is equal, or new, or was edited by its owner since.
+        if old { return if !shared || same_all(t, path, mut m) || (!still && !plain) { Fate.Drop } else { Fate.Leave } }
+        return if shared && plain { Fate.Back } else { Fate.Leave }
     }
     if copy { return Fate.Drop }
-    // A change of its other names gives it a new time, so that alone proves nothing.
-    if link { return if done && still && plain && !same_all(t, path, mut m) { Fate.Back } else { Fate.Drop } }
+    if link { return if done && plain && still && !same_all(t, path, mut m) { Fate.Leave } else { Fate.Drop } }
     // A copy that isn't finished. Logs from before 0.5 don't tell.
     if !family && (l.making.contains(e.id) || (l.began == 0i64 && shared)) { return Fate.Drop }
-    if family { return if done && same_all(t, path, mut m) { Fate.Drop } else if done && still && plain { Fate.Back } else { Fate.Leave } }
-    if none { Fate.Name } else if done && (still || plain) { Fate.Back } else { Fate.Leave }
+    if family { return if done && same_all(t, path, mut m) { Fate.Drop } else { Fate.Leave } }
+    if done && plain { Fate.Back } else { Fate.Leave }
 }
 
 /// Why `waste` counts more than `save` can free.
@@ -1221,8 +1214,9 @@ priv fn look_born(path: [u8], mut m: Buffers) needs { std.os.Libc, Sys } fails {
     if code != 0i32 { fail std.os.Errno { code } }
 }
 
+/// `careful`: something was left under a temporary name.
 /// Undoes the entries from `from` to `to`: all copies first, then the disk, then the swaps.
-priv fn undo_some(b: [u8], l: Log, from: u64, to: u64, dir: str, file: str, older: Vec<str>, mut t: Tally, mut m: Buffers) needs { std.os.Libc, Sys } {
+priv fn undo_some(b: [u8], l: Log, from: u64, to: u64, dir: str, file: str, older: Vec<str>, careful: bool, mut t: Tally, mut m: Buffers) needs { std.os.Libc, Sys } {
     let copies: Vec<Copy> = []
     // For each entry, the name that already has its copy, from a run that was stopped.
     let ready: Vec<Option<u64>> = []
@@ -1239,10 +1233,14 @@ priv fn undo_some(b: [u8], l: Log, from: u64, to: u64, dir: str, file: str, olde
     let began: i64 = if l.began != 0i64 { l.began } else { try { look_born(place, mut m)?; born(m.stx) } catch { _ => 0i64 } }
     let making: std.bytes.Bytes = std.bytes.Bytes.new()
     making.push_byte(MAKING)
-    for i in from..to { making.push_u64_le(l.entries[i].id) }
+    for i in from..to {
+        // What tidy left may be somebody's.
+        let free: bool = true
+        if careful { for k in 0..l.entries[i].count { if (try { lstat(temp_beside(name_of(b, l, l.entries[i].first + k), "u", l.tag, l.entries[i].id, k).view_of(), mut m.stx)?; true } catch { _ => false }) { free = false } } }
+        if free { making.push_u64_le(l.entries[i].id) }
+    }
     let noted: i32 = tell_older(dir, [file.clone()], making)
     if noted != 0i32 {
-        t.left += 1u64
         t.full = noted == std.os.ENOSPC || noted == OVER_QUOTA
         warn(mut t.warnings, "can't write to the undo log", place, noted)
     }
@@ -1376,7 +1374,12 @@ priv fn account(b: [u8], l: Log, away: Vec<u64>, other: Vec<u64>, mut m: Buffers
             all.insert(f, whole)
         }
     }
-    for f in away { if !(all.lookup(f) ?? false) { moved += 1u64 } }
+    // After a save that was forgotten, nobody knows whether one of the names is the missing one.
+    for f in away {
+        let unsure: bool = false
+        for ino in l.kin.by.lookup(f) ?? [] { if l.merged.lookup(ino) is .Some(_) { unsure = true } }
+        if unsure || !(all.lookup(f) ?? false) { moved += 1u64 }
+    }
     for f in other { if !(all.lookup(f) ?? false) { lost += 1u64 } }
     (moved, lost)
 }
@@ -1513,7 +1516,7 @@ pub fn undo_main(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.sys.E
             std.os.write_stderr(line)
         }
         let to: u64 = std.num.min(at + step, log.entries.len())
-        undo_some(b, log, at, to, dir, file, all, mut t, mut m)
+        undo_some(b, log, at, to, dir, file, all, stuck > 0u64, mut t, mut m)
         at = to
     }
     if show { std.os.write_stderr("\r                         \r") }
