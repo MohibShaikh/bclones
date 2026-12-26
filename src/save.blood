@@ -38,6 +38,7 @@ pub shareable extern service Sys {
     fn is_fixed(fd: i32) -> i32 = "bclones_is_fixed";
     fn can_give(uid: u32, gid: u32) -> i32 = "bclones_can_give";
     fn write_holes(fd: i32, data: [u8], at: u64) -> i32 = "bclones_write_holes";
+    fn set_link_mode(path: [u8], mode: u32) -> i32 = "bclones_set_link_mode";
     fn set_times(path: [u8], sec: i64, nsec: i64) -> i32 = "bclones_set_times";
     fn set_owner(path: [u8], uid: u32, gid: u32) -> i32 = "bclones_set_owner";
     fn set_folder_mode(path: [u8], mode: u32) -> i32 = "bclones_set_folder_mode";

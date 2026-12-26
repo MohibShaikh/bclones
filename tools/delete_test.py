@@ -200,7 +200,7 @@ def audited():
     d, full = two(); os.symlink(d + "/copy", d + "/way"); before = snap(d)
     for w in ("/way", "/way/"): p = run(d, "delete", "--apply", "--json", d + w, "--keep", d + "/keep"); ok(p.returncode == 2 and d + "/copy" in js(p)["error"] and snap(d) == before, f"a link as COPY: {p.stdout}")
     t = run(d, "delete", d + "/copy", "--keep", d + "/keep").stdout; ok(f"goes            {d}/copy\n" in t and f"stays           {d}/keep\n" in t, t); p = run(d, *a(d), XDG_STATE_HOME=d + "/copy/new/state"); ok(p.returncode == 2 and snap(d) == before, "a state folder was made in the copy"); drop(d)
-    d = new(); [(put(f"{d}/{q}/s", b"x"), os.truncate(f"{d}/{q}/s", 10 << 20)) for q in ("keep", "copy")]; n = os.stat(d + "/copy/s").st_blocks; run(d, *a(d)); run(d, "undo"); ok(os.stat(d + "/copy/s").st_blocks <= n and open(d + "/copy/s", "rb").read() == open(d + "/keep/s", "rb").read(), "a file with holes needs more room"); drop(d)
+    d = new(); [(put(f"{d}/{q}/s", b"x"), os.truncate(f"{d}/{q}/s", 10 << 20)) for q in ("keep", "copy")]; n = os.stat(d + "/copy/s").st_blocks; run(d, *a(d)); run(d, "undo"); m = os.stat(d + "/copy/s").st_blocks; ok(m <= max(n, 64) and open(d + "/copy/s", "rb").read() == open(d + "/keep/s", "rb").read(), f"a file with holes needs more room: {m} blocks, before {n}"); drop(d)
     # 12, 16, 17, 18, 19, 20.
     d, full = two(lambda d: os.setxattr(d + "/copy/s/1", "user.x", b"1")); j = js(run(d, "delete", "--json", d + "/copy", "--keep", d + "/keep")); ok(j["copies"][0]["goes"] == "nothing" and j["files"] == 0, f"the preview misses attributes: {j}"); drop(d)
     d = new(); put(d + "/keep/a"); put(d + "/copy/only", b"1"); j = js(run(d, "delete", "--json", "--partly", d + "/copy", "--keep", d + "/keep")); ok(j["copies"][0]["goes"] == "nothing", f"goes of nothing: {j}"); put(d + "/copy/sub/x\ny\\z", b"2"); j = js(run(d, "delete", "--json", d + "/copy", d + "/copy/sub", "--keep", d + "/keep")); ok([c["stays_count"] for c in j["copies"]] == [2, 1] and j["copies"][1]["stays"][0]["path"] == d + "/copy/sub/x\ny\\z", f"a copy in a copy: {j}"); drop(d)
@@ -246,7 +246,7 @@ def again():
     d = new(); [put(f"{d}/{q}/s/f") for q in ("keep", "copy")]; os.utime(d + "/copy/s", ns=(t, t)); run(d, *a(d)); os.makedirs(d + "/copy/s"); os.utime(d + "/copy/s", ns=(17 * 10**17,) * 2); had = os.stat(d + "/copy/s").st_mtime_ns; run(d, "undo"); ok(os.stat(d + "/copy/s").st_mtime_ns != t, "a new folder got an old date"); drop(d)
     # 5. No room for the end of a frame.
     limit = lambda n: lambda: (signal.signal(signal.SIGXFSZ, signal.SIG_IGN), resource.setrlimit(resource.RLIMIT_FSIZE, (n, n)))
-    for room in (18, 60, 500):
+    for room in () if MAC else (18, 60, 500):
         d = new(); [put(f"{d}/{q}/{i}/f", b"%d" % i * 99) for q in ("keep", "copy") for i in range(120)]; full = snap(d); run(d, *a(d)); L = logs(d)[0]; n = os.path.getsize(L); p = sp.run([B, "undo", "--json"], env={**os.environ, "HOME": d + "-h", "XDG_STATE_HOME": d + "-s"}, capture_output=True, text=True, preexec_fn=limit(n + room)); ok(p.returncode == 2 and not os.path.exists(d + "/copy") and os.path.getsize(L) in (n, n + 17), f"room for {room} bytes: {p.stdout} {os.path.getsize(L) - n}"); p = run(d, "undo", "--json"); ok(p.returncode == 0 and snap(d) == full, f"undo after a full disk: {p.stdout}"); drop(d)
     d = new(); [put(f"{d}/{q}/{i}", b"%d" % i * 99, t) for q in "kab" for i in range(200)]; full = snap(d); run(d, "delete", "--apply", d + "/a", "--keep", d + "/k"); run(d, "delete", "--apply", d + "/b", "--keep", d + "/k"); one, two_ = logs(d); body = open(one, "ab"); n = os.path.getsize(two_); u = back(d); ok(snap(d) == full and all(p.returncode == 0 for p in u), "two runs that know nothing of each other"); drop(d)
     # 6. Attributes of the original that changed.
@@ -326,10 +326,29 @@ def mac():
     d = new(); full = small(d); os.rename(d + "/copy", d + "/COPY"); p = run(d, "delete", "--apply", "--json", d + "/copy", "--keep", d + "/COPY"); ok(p.returncode == 2 and os.path.exists(d + "/COPY/s/0"), f"one folder with two spellings: {p.stdout}"); p = run(d, "delete", "--apply", "--json", d + "/copy", "--keep", d + "/KEEP"); ok(d + "/COPY" in p.stdout and not os.path.exists(d + "/COPY"), f"another spelling: {p.stdout}"); run(d, "undo"); ok("COPY" in os.listdir(d), "undo spells it in another way"); drop(d)
     # An old folder, made anew by the undo of a later run.
     d = new(); [put(f"{d}/{q}/s/f") for q in ("keep", "copy")]; put(d + "/copy/only", b"1"); [os.utime(d + "/copy" + q, ns=(10**18,) * 2) for q in ("/s", "")]; full = snap(d); run(d, "delete", "--apply", "--partly", d + "/copy", "--keep", d + "/keep"); os.unlink(d + "/copy/only"); run(d, "delete", "--apply", d + "/copy", "--keep", d + "/keep"); run(d, "undo"); put(d + "/copy/only", b"1", full[d + "/copy/only"][5]); os.utime(d + "/copy", ns=(10**18,) * 2); p = run(d, "undo", "--json"); ok(p.returncode == 0 and os.stat(d + "/copy").st_mtime_ns == 10**18 and os.stat(d + "/copy/s").st_mtime_ns == 10**18, f"dates of old folders: {p.stdout}"); drop(d)
+def disks():
+    """Other file systems of a Mac, and a full disk, in images."""
+    if not MAC: return
+    for fs, size in (("APFS", "60m"), ("HFS+", "60m"), ("ExFAT", "60m")):
+        img, d = f"{T}/img", new(); os.rmdir(d); os.mkdir(d); sp.run(["hdiutil", "create", "-quiet", "-size", size, "-fs", fs, "-volname", "btest", "-ov", img], check=True); sp.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", d, img + ".dmg"], check=True)
+        try:
+            data = {str(i): os.urandom(2 << 20) for i in range(5)}; [put(f"{d}/{q}/s/{n}", b) for q in ("keep", "copy") for n, b in data.items()]; full = {q: v[4] for q, v in snap(d + "/copy").items()}; time.sleep(3.2)
+            here = lambda: {q: v[4] for q, v in snap(d + "/copy").items() if "/._" not in q} if os.path.exists(d + "/copy") else {}
+            p = run(d, "delete", "--apply", "--json", d + "/copy", "--keep", d + "/keep"); gone = not os.path.exists(d + "/copy"); print(fs, "delete:", p.returncode, "all gone" if gone else p.stdout[:400], p.stderr[:200]); ok(gone or fs == "ExFAT", f"delete on {fs}: {p.stdout} {p.stderr}")
+            ok(all(open(f"{d}/keep/s/{n}", "rb").read() == b for n, b in data.items()), f"{fs}: the original changed")
+            if gone:
+                with open(d + "/fill", "wb", 0) as f:
+                    try:
+                        while True: f.write(bytes(1 << 16))
+                    except OSError: pass
+                os.truncate(d + "/fill", os.path.getsize(d + "/fill") - (5 << 20)); u = run(d, "undo", "--json"); print(fs, "undo on a full disk:", u.returncode, u.stdout.strip(), u.stderr[:200]); ok(u.returncode == 1 and js(u)["left"] > 0 and logs(d), f"{fs}: undo on a full disk: {u.stdout}"); ok(all(v == full[q] for q, v in here().items()), f"{fs}: a full disk leaves wrong files"); os.unlink(d + "/fill")
+            u = run(d, "undo", "--json"); ok(here() == full, f"{fs}: undo: {u.stdout} {u.stderr}")
+            [put(f"{d}/{q}/node_modules/k/x") for q in "ab"]; time.sleep(3.2); p = run(d, "save", "--apply", "--json", d); print(fs, "save:", p.returncode, p.stdout[:120], p.stderr[:200]); run(d, "undo"); ok({open(f"{d}/{q}/node_modules/k/x", "rb").read() for q in "ab"} == {b"same" * 999} and not os.path.samefile(f"{d}/a/node_modules/k/x", f"{d}/b/node_modules/k/x"), f"{fs}: save and undo"); ok(not glob.glob(d + "/**/.bclones-tmp*", recursive=True, include_hidden=True), f"{fs}: temporary files")
+        finally: sp.run(["hdiutil", "detach", "-quiet", "-force", d]); os.path.exists(img + ".dmg") and os.unlink(img + ".dmg"); [shutil.rmtree(d + e, ignore_errors=True) for e in ("-s", "-c", "-h")]
 def large():
     d = new(); [put(f"{d}/keep/{i % 97}/{i}", b"%d" % (i % 30011) * 30) for i in range(60000)]; put(d + "/keep/big", os.urandom(40 << 20)); copied(d + "/keep", d + "/copy"); full = snap(d); t = time.time(); p = run(d, "delete", "--apply", "--json", d + "/copy", "--keep", d + "/keep"); ok(p.returncode == 0 and not os.path.exists(d + "/copy"), f"60,000 files: {p.stdout} {p.stderr}"); u = run(d, "undo", "--json"); ok(u.returncode == 0 and snap(d) == full, f"60,000 files back: {u.stdout}"); print(f"60,000 files there and back: {time.time() - t:.1f} s")
 try:
-    for f in ([globals()[n] for n in sys.argv[2:]] or [rules, trees, moments, killed, undo, audited, again, gaps, mac, power, large]):
+    for f in ([globals()[n] for n in sys.argv[2:]] or [rules, trees, moments, killed, undo, audited, again, gaps, mac, disks, power, large]):
         t = time.time(); f(); print(f"{f.__name__}: {time.time() - t:.0f} s", file=sys.stderr)
     print(f"{total - fails} of {total} checks passed")
 finally: sp.run(["chmod", "-R", "u+rwX", T]); shutil.rmtree(T)

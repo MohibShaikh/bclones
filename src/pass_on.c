@@ -415,6 +415,16 @@ int32_t bclones_make_link(const char *to, size_t to_len, const char *path, size_
     (void)to_len, (void)len;
     IN_PARENT(path, symlinkat(to, d, leaf));
 }
+// Links have permissions of their own on macOS.
+int32_t bclones_set_link_mode(const char *path, size_t len, uint32_t mode) {
+    (void)len;
+#ifdef __APPLE__
+    IN_PARENT(path, fchmodat(d, leaf, (mode_t)mode, AT_SYMLINK_NOFOLLOW));
+#else
+    (void)path, (void)mode;
+    return 0;
+#endif
+}
 int32_t bclones_set_times(const char *path, size_t len, int64_t sec, int64_t nsec) {
     (void)len;
     struct timespec t[2] = {{.tv_sec = sec, .tv_nsec = nsec}, {.tv_sec = sec, .tv_nsec = nsec}};

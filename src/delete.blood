@@ -949,7 +949,7 @@ priv fn Plans.carry_out(p: Plans, checked: Vec<Checked>, raw: i32, tag: u64, mut
         let to: std.bytes.Bytes = copy_bytes(names[k.to.off..(k.to.off + k.to.len)])
         join_into(mut path, p.tree.path(outs, g), names[k.name.off..(k.name.off + k.name.len)])
         if look_at(path.view_of(), mut m) != 0i32 || m.stx.ino != k.ino || odd_date(m.stx) || !std.bytes.eq(leads_to(path.view_of(), mut m), to.view_of()) { total.changed += 1u64; continue }
-        push_lost(mut log, Lost { kind: GONE_LINK, id: i, mtime: stx_mtime(m.stx), mode: 0u32, uid: m.stx.uid, gid: m.stx.gid, ino: k.ino }, [path.clone()], [to.clone()])
+        push_lost(mut log, Lost { kind: GONE_LINK, id: i, mtime: stx_mtime(m.stx), mode: (m.stx.mode & 0xFFFu16).to_u32(), uid: m.stx.uid, gid: m.stx.gid, ino: k.ino }, [path.clone()], [to.clone()])
         links.push(Doomed { path: path.clone(), to, twin: l.twin.clone(), ino: k.ino, id: i, root: p.side[g].to_u64() })
     }
     if log.len() > 0u64 { log_error = append(raw, log.view_of()) }
@@ -1411,6 +1411,7 @@ priv fn link_back(b: [u8], l: Gone, x: Lost, mut t: Back, mut m: Buffers) needs 
     let (s, ns) = split_time(x.mtime)
     let code: i32 = Sys.make_link(zeroed_path(to).view_of(), zt.view_of())
     if code == 0i32 { code = Sys.set_owner(zt.view_of(), x.uid, x.gid) }
+    if code == 0i32 { code = Sys.set_link_mode(zt.view_of(), x.mode) }
     if code == 0i32 { code = Sys.set_times(zt.view_of(), s, ns) }
     if code == 0i32 { code = beside(temp.view_of(), path) }
     if code == 0i32 { t.links += 1u64 } else { let _ = remove(temp.view_of()); t.fault(path, code) }
