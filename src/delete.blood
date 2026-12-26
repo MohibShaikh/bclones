@@ -1277,7 +1277,7 @@ priv fn make_again(source: [u8], temp: [u8], x: Lost, mut m: Buffers) -> bool ne
     let holes: bool = x.blocks * 512u64 < x.size
     let good: bool = true
     try {
-        // First, because APFS fills the rest of a file that grows after something was written to it.
+        // First, so that there is something to make holes in.
         if holes { let c: i32 = Sys.set_size(to, x.size); if c != 0i32 { fail std.os.Errno { code: c } } }
         let h: Hash128 = Hash128.new()
         let at: u64 = 0u64

@@ -642,7 +642,18 @@ int32_t bclones_write_holes(int32_t fd, const char *data, size_t len, uint64_t a
     static const char zero[4096];
     for (size_t i = 0; i < len;) {
         size_t n = len - i < 4096 ? len - i : 4096;
-        if (n == 4096 && !memcmp(data + i, zero, n)) { i += n; continue; }
+        if (n == 4096 && !memcmp(data + i, zero, n)) {
+            size_t from = i;
+            while (len - i >= 4096 && !memcmp(data + i, zero, 4096)) i += 4096;
+#ifdef __APPLE__
+            // APFS takes space for the whole file, so this gives it back. If that fails, it only costs room.
+            struct fpunchhole hole = {.fp_offset = (off_t)(at + from), .fp_length = (off_t)(i - from)};
+            fcntl(fd, F_PUNCHHOLE, &hole);
+#else
+            (void)from;
+#endif
+            continue;
+        }
         ssize_t w = pwrite(fd, data + i, n, (off_t)(at + i));
         if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return w ? errno : EIO;
