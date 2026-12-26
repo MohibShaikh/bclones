@@ -1,4 +1,4 @@
-# Builds for both processors, and runs the tests on each. ARM is a real one here.
+# Builds for Linux on both processors and for the Mac, and runs the tests on each. ARM is a real one here.
 name: test
 on:
   pull_request:
@@ -44,3 +44,23 @@ jobs:
           [ ${{ matrix.program }} = bclones ] || mv ${{ matrix.program }} bclones
           chmod +x bclones && ./bclones --version
           tools/test.sh /tmp/fclones/bin/fclones
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh && sh install.sh --version 0.0.22
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      # Twice, in two places and with an empty cache, because a release has to be the same each time.
+      - run: |
+          cp -R . /tmp/again && ./build.sh && ./bclones --version && blood test
+          rm -rf ~/.cache/blood ~/Library/Caches/blood
+          cd /tmp/again && ./build.sh && cmp bclones "$OLDPWD/bclones"
+      # The release has this very file. Upload keeps no permissions, so tools/test.sh runs on the one here.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-mac
+          path: bclones
+      - run: cargo install fclones --version 0.35.0 --locked --root /tmp/fclones
+      - run: tools/test.sh /tmp/fclones/bin/fclones
