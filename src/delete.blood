@@ -1515,13 +1515,14 @@ pub fn undo_delete(b: [u8], dir: str, file: str, earlier: Vec<str>, json: bool, 
         // One that never went, or that the undo of a later run made anew.
         let ours: bool = if l.kin.time(x.ino, m.stx.ino) is .Some(t) { t == born(m.stx) } else { false }
         if !made[i] && !ours { continue }
-        if tell && made[i] { push_move(mut moves, x.ino, m.stx.ino, born(m.stx)) }
         if !disks.contains(stx_dev(m.stx)) { disks.push(stx_dev(m.stx)); places.push(zeroed_path(path)) }
         let zp: std.bytes.Bytes = zeroed_path(path)
         let (s, ns) = split_time(x.mtime)
         let code: i32 = if made[i] { Sys.set_owner(zp.view_of(), x.uid, x.gid) } else { 0i32 }
         if code == 0i32 { code = Sys.set_times(zp.view_of(), s, ns) }
         if code == 0i32 && made[i] { code = Sys.set_folder_mode(zp.view_of(), x.mode) }
+        // On a Mac an old date makes the folder as old as that, so this comes after it.
+        if tell && made[i] && there(path, mut m) { push_move(mut moves, x.ino, m.stx.ino, born(m.stx)) }
         // Only its owner can give a folder a date. If it never went, that is all it lacks.
         if code != 0i32 && (made[i] || code != std.os.EPERM) { t.fault(path, code) }
     }

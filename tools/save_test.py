@@ -1,8 +1,9 @@
 """Tries to make save and undo lose, change or misreport something, in folders of its own.
 usage: save_test.py BCLONES. Needs cc, git and strace."""
 import glob, hashlib, json, os, random, shutil, signal, stat, subprocess as sp, sys, tempfile, threading, time
-B = os.path.abspath(sys.argv[1]); here = os.path.dirname(os.path.abspath(__file__)); T = tempfile.mkdtemp(prefix="bsave-", dir=os.environ.get("AT", "/dev/shm")); r = random.Random(int(os.environ.get("SEED", "1"))); fails = total = count = 0
-for n in ("worst_moment", "intruder"): sp.run(["cc", "-shared", "-fPIC", "-o", f"{T}/{n}.so", f"{here}/{n}.c", "-ldl"], check=True)
+from system import MAC, ODD, build, copy, dated, folder, full as no_room, hit, load
+B = os.path.abspath(sys.argv[1]); here = os.path.dirname(os.path.abspath(__file__)); T = folder("bsave-"); r = random.Random(int(os.environ.get("SEED", "1"))); fails = total = count = 0
+build(T, "worst_moment", "intruder", *["inject"] * MAC)
 SAME = b"same" * 999
 def ok(c, what):
     global fails, total
@@ -37,10 +38,10 @@ def tree(d, projects=5, packages=20, seed=3):
             for n, data, mode in fs: put(f"{d}/p{j}/node_modules/pkg{k}/{n}", data, mode=mode)
             if k % 4 == 0: os.link(f"{d}/p{j}/node_modules/pkg{k}/{fs[0][0]}", f"{d}/p{j}/node_modules/pkg{k}/again")
 def rules():
-    d = new(); tree(d); n = "node_modules"; pair(d, "m/a"); os.chmod(f"{d}/b/{n}/m/a", 0o600); pair(d, ".cache/c"); pair(d, ".package-lock.json"); pair(d, ".pnpm/q@1/node_modules/q/i.js"); pair(d, ".bun/q@1/i.js"); pair(d, "odd/new\nline ' ü"); pair(d, "odd/\udcff\udcfe"); put(d + "/a/src/i.js"); put(d + "/b/src/i.js"); os.symlink("k", f"{d}/a/{n}/sym")
+    d = new(); tree(d); n = "node_modules"; pair(d, "m/a"); os.chmod(f"{d}/b/{n}/m/a", 0o600); pair(d, ".cache/c"); pair(d, ".package-lock.json"); pair(d, ".pnpm/q@1/node_modules/q/i.js"); pair(d, ".bun/q@1/i.js"); pair(d, "odd/new\nline ' ü"); pair(d, "odd/" + ODD); put(d + "/a/src/i.js"); put(d + "/b/src/i.js"); os.symlink("k", f"{d}/a/{n}/sym")
     full, disk = snap(d, True, True), used(d); p = run(d, "save", d); ok(p.returncode == 0 and "Nothing has changed" in p.stdout and len(p.stdout) < 1500, "preview"); ok(snap(d, True, True) == full and not os.path.exists(d + "-s"), "the preview changed something"); pj = js(run(d, "save", "--json", d))
     a = js(run(d, "save", "--apply", "--json", d)); ok(snap(d) == {k: v[:4] for k, v in full.items()}, "apply changed bytes, mode or owner"); ok(disk - used(d) == a["freed_bytes"] > 0, f"freed {a.get('freed_bytes')}, the disk says {disk - used(d)}"); ok(pj["freeable_bytes"] >= a["freed_bytes"], "the preview promised less")
-    g = lambda k: shared(f"{d}/a/{n}/{k}", f"{d}/b/{n}/{k}"); ok(all(map(g, (".pnpm/q@1/node_modules/q/i.js", ".bun/q@1/i.js", "odd/new\nline ' ü", "odd/\udcff\udcfe"))), "not shared"); ok(not any(map(g, ("m/a", ".cache/c", ".package-lock.json", "../src/i.js"))), "shared, but shouldn't be"); ok(not temps(d), "temporary files"); ok(js(run(d, "save", "--json", d))["freeable_bytes"] == 0, "a second save finds more")
+    g = lambda k: shared(f"{d}/a/{n}/{k}", f"{d}/b/{n}/{k}"); ok(all(map(g, (".pnpm/q@1/node_modules/q/i.js", ".bun/q@1/i.js", "odd/new\nline ' ü", "odd/" + ODD))), "not shared"); ok(not any(map(g, ("m/a", ".cache/c", ".package-lock.json", "../src/i.js"))), "shared, but shouldn't be"); ok(not temps(d), "temporary files"); ok(js(run(d, "save", "--json", d))["freeable_bytes"] == 0, "a second save finds more")
     u = js(run(d, "undo", "--json")); ok(u.get("complete") is True and u["restored"] == a["files"], f"undo: {u}"); ok(snap(d, True, True) == full, "undo didn't bring back contents, times, owners and links as they were"); ok(used(d) == disk, f"undo needs {used(d)}, before it was {disk}"); ok(not logs(d), "a log is left")
 def stores():
     d = new(); s = put(d + "-store/x"); a = f"{d}/a/node_modules/.pnpm/k@1/x"; os.makedirs(os.path.dirname(a)); os.link(s, a); x, y = put(f"{d}/b/node_modules/k/x"), put(f"{d}/c/node_modules/k/x"); run(d, "save", "--apply", d); ok(os.stat(s).st_nlink == 2 and shared(x, y), "a store file got new links")
@@ -128,14 +129,32 @@ def python_again():
     d = new(); x = env(d + "/a/.venv"); y = env(d + "/a/.next/standalone/.venv"); j = js(run(d, "save", "--json", d, d + "/a", d + "/a/.next")); ok(len({l["path"] for l in j["left_alone"]}) == j["left_alone_count"], f"left alone twice: {j}")
 def moments():
     for i in (0, 1):
-        d = new(); p = pair(d); run(d, "save", "--apply", d, LD_PRELOAD=T + "/worst_moment.so", MODE="keep", KEEP=p[i]); ok(open(p[1 - i], "rb").read() == SAME, "an edit of the kept file reached the other project")
-    d = new(); pair(d); run(d, "save", "--apply", d, LD_PRELOAD=T + "/worst_moment.so", MODE="gone"); ok(not temps(d), "a file was stranded")
-    d = new(); x, y = pair(d); z = d + "/b/node_modules/k/again"; os.link(y, z); before = snap(d); j = js(run(d, "save", "--apply", "--json", d, LD_PRELOAD=T + "/intruder.so", INTRUDER_LOG=d + "-i")); n = sum(shared(x, q) for q in (y, z)); ok(j.get("files") == n and (n == 0 or logs(d)), f"shared {n} names, says {j.get('files')}, log {logs(d)}"); run(d, "undo"); ok(not shared(x, y) and not shared(x, z), "undo after a save in part")
+        d = new(); p = pair(d); run(d, "save", "--apply", d, **load(T + "/worst_moment.so", MODE="keep", KEEP=p[i])); ok(open(p[1 - i], "rb").read() == SAME, "an edit of the kept file reached the other project")
+    d = new(); pair(d); run(d, "save", "--apply", d, **load(T + "/worst_moment.so", MODE="gone")); ok(not temps(d), "a file was stranded")
+    d = new(); x, y = pair(d); z = d + "/b/node_modules/k/again"; os.link(y, z); before = snap(d); j = js(run(d, "save", "--apply", "--json", d, **load(T + "/intruder.so", INTRUDER_LOG=d + "-i"))); n = sum(shared(x, q) for q in (y, z)); ok(j.get("files") == n and (n == 0 or logs(d)), f"shared {n} names, says {j.get('files')}, log {logs(d)}"); run(d, "undo"); ok(not shared(x, y) and not shared(x, z), "undo after a save in part")
     for act in ("save", "undo"):
         d = new(); tree(d, 4, 25); before = snap(d); log = d + "-i"
         if act == "undo": run(d, "save", "--apply", d)
-        run(d, *(["save", "--apply", d] if act == "save" else ["undo"]), LD_PRELOAD=T + "/intruder.so", INTRUDER_LOG=log); last = dict(reversed(l.rstrip("\n").split("\t")) for l in open(log)); now = snap(d); lost = [q for q, k in last.items() if open(q, "rb").read() != b"intruder " + k.encode()]
+        run(d, *(["save", "--apply", d] if act == "save" else ["undo"]), **load(T + "/intruder.so", INTRUDER_LOG=log)); last = dict(reversed(l.rstrip("\n").split("\t")) for l in open(log)); now = snap(d); lost = [q for q, k in last.items() if open(q, "rb").read() != b"intruder " + k.encode()]
         ok(len(last) > 40 and not lost, f"{act}: {len(lost)} of {len(last)} new files lost"); ok(not [q for q in before if q not in last and now.get(q) != before[q]], f"{act}: other files changed"); ok(not temps(d), f"{act}: temporary files")
+def gaps():
+    """An edit in place that keeps size and date, right before the files change places, and a save that is killed between two names."""
+    open(T + "/edit.py", "w").write("import os, sys\np = sys.argv[1]; s = os.stat(p); f = open(p, 'r+b'); f.write(b'Z' * len(open(p, 'rb').read())); f.close(); os.utime(p, ns=(s.st_atime_ns, s.st_mtime_ns))\n"); ds = []
+    for old in (True, False):
+        for side in (0, 1):
+            for wait in ("", "& sleep .3"): d = new(); ds.append((d, pair(d), old, side, wait))
+        if old: time.sleep(3.2)
+    for d, p, old, side, wait in ds:
+        run(d, "save", "--apply", d, **load(T + "/worst_moment.so", MODE="run", RUN=f"{sys.executable} '{T}/edit.py' '{p[side]}' {wait}")); time.sleep(.5); ok({open(q, "rb").read() for q in p} == {SAME, b"Z" * len(SAME)} and open(p[side], "rb").read() != SAME, f"an edit of file {side}, old {old}, {wait}"); ok(not temps(d), "an edit leaves temporary files")
+    for n in (2, 3):
+        for call in ("renameat2", "unlinkat,unlink"):
+            for k in range(1, n + 1):
+                for then in ("undo", "save", "edit"):
+                    d = new(); x, y = pair(d); [os.link(x, f"{x}{i}") for i in range(4)]; [os.link(y, f"{y}{i}") for i in range(n - 1)]; full = snap(d, True, True); run(d, "save", "--apply", "-t1", d, **hit(T, call, "SIGKILL", k)); part = len({os.stat(q).st_ino for q in [y] + [f"{y}{i}" for i in range(n - 1)]}) > 1
+                    if then == "save": run(d, "save", "--apply", d); run(d, "undo")
+                    if then == "edit": old = [q for q in [y] + [f"{y}{i}" for i in range(n - 1)] if not shared(q, x)]; [open(q, "ab").write(b"MINE") for q in old[:1]]; run(d, "undo"); ok(not old or all(open(q, "rb").read() == SAME + b"MINE" for q in old) and not shared(old[0], x), f"an edit after a save killed at {call} {k}"); continue
+                    for _ in range(3): run(d, "undo")
+                    ok(snap(d, True, True) == full and not temps(d), f"save killed at {call} {k} of {n} names (in part: {part}), then {then}: not one file any more")
 def killed():
     calls = "linkat,link,renameat2,unlinkat,unlink,fsync,write,openat,rename"
     def small(d):
@@ -149,7 +168,7 @@ def killed():
             for n in range(1, 60):
                 d = new(); full = small(d); plain = {k: v[:4] for k, v in full.items()}
                 if act == "undo": run(d, "save", "--apply", d)
-                p = run(d, *(["save", "--apply", "-t", "1", d] if act == "save" else ["undo"]), pre=("strace", "-f", "-o", "/dev/null", "-e", f"inject={call}:signal=SIGKILL:when={n}"))
+                p = run(d, *(["save", "--apply", "-t", "1", d] if act == "save" else ["undo"]), **hit(T, f"{call}", f"SIGKILL", n))
                 if p.returncode in (0, 1): shutil.rmtree(d); break
                 done += 1; now = {k: v for k, v in snap(d).items() if ".bclones-tmp" not in k}; ok(now == plain, f"{act} killed at {call} {n}: files changed")
                 what = r.choice(["undo", "save", "both"])
@@ -184,6 +203,7 @@ def undo():
     d = new(); x, y = pair(d); os.setxattr(x, "user.label", b"one"); os.setxattr(y, "user.label", b"two"); p = run(d, "save", "--apply", d); ok(not shared(x, y) and "labels" in p.stdout, "different labels")
 def power():
     """What is on the disk when, read from the calls. A power cut may come after any of them."""
+    if MAC: return  # Needs strace.
     def calls(d, *a): log = d + "-t"; run(d, *a, pre=("strace", "-f", "-y", "-o", log, "-e", "trace=syncfs,fsync,renameat2,unlinkat,unlink,write,pwrite64,openat,rename")); return [l.split(None, 1)[1] for l in open(log, errors="replace")]
     d = new(); [pair(d, f"k/{i}", bytes([i]) * 9000) for i in range(5)]; c = calls(d, "save", "--apply", d); swap = [i for i, l in enumerate(c) if l.startswith("renameat2")]
     ok(len(swap) == 5 and any("syncfs" in l for l in c[:swap[0]]), "save: the files that stay aren't on the disk before others go"); logged = [i for i, l in enumerate(c) if l.startswith("fsync") and "undo-" in l]; ok(logged and any(logged[0] < i < swap[0] or i > swap[0] for i in logged) and [i for i in logged if i < swap[0]], "save: no log on the disk before the first swap")
@@ -191,25 +211,25 @@ def power():
     ok(len(swap) == 5 and len(wrote) >= 5 and any(max(wrote) < i < swap[0] for i in sync), "undo: copies change places before they are on the disk"); ok(gone and any(swap[-1] < i < gone[0] for i in sync), "undo: the log goes before the names are on the disk")
 def second():
     """Findings of the audit of 0.2."""
-    W = dict(LD_PRELOAD=T + "/worst_moment.so", MODE="run")
+    W = load(T + "/worst_moment.so", MODE="run")
     d = new(); x, y = pair(d); run(d, "save", "--apply", d); u = js(run(d, "undo", "--json", RUN=f"echo EDIT >> '{x}'", **W)); ok(not shared(x, y) and u["complete"] is True, f"an edit during undo: shared {shared(x, y)}, {u}"); ok(b"EDIT" in open(x, "rb").read(), "the edit is lost")
     for name, how in (("node_modules renamed", lambda d: [os.rename(f"{d}/{p}/node_modules", f"{d}/{p}/nm.old") for p in "ab"]), ("a project replaced", lambda d: (os.rename(d + "/b", d + "/b-old"), os.mkdir(d + "/b"))), ("moved and installed again", lambda d: (os.rename(d + "/b", d + "/b-old"), pair(d, ps="b"))), ("linked by somebody else", lambda d: os.link(d + "/a/node_modules/k/x", d + "/mine"))):
         d = new(); pair(d); run(d, "save", "--apply", d); how(d); p = run(d, "undo", "--json"); ok(p.returncode == 1 and js(p)["complete"] is False and logs(d), f"undo counts as complete: {name}")
     d = new(); c = d + "/.cache/yarn/v6"; x = put(c + "/npm-k-1/node_modules/k/x"); put(c + "/npm-k-1/node_modules/k/.yarn-metadata.json", b"{}"); z = put(d + "/yc/npm-k-1/node_modules/k/x"); put(d + "/yc/npm-k-1/node_modules/k/.yarn-metadata.json", b"{}"); a, b = pair(d); run(d, "save", "--apply", d); ok(os.stat(x).st_nlink == 1 and os.stat(z).st_nlink == 1 and shared(a, b), "the cache of Yarn 1 was shared")
-    old = 499162500 * 10**9; d = new(); x, y = (put(f"{d}/{p}/node_modules/k/x", b"v1.0.1", old) for p in "ab"); run(d, "save", "--apply", d, RUN=f"for f in '{x}' '{y}'; do printf v1.0.2 > \"$f.n\"; touch -d @499162500 \"$f.n\"; done; mv '{y}.n' '{y}'; rm '{x}.n'", KILL="1", **W)
+    old = 499162500 * 10**9; d = new(); x, y = (put(f"{d}/{p}/node_modules/k/x", b"v1.0.1", old) for p in "ab"); run(d, "save", "--apply", d, RUN=f"for f in '{x}' '{y}'; do printf v1.0.2 > \"$f.n\"; {sys.executable} -c 'import os, sys; os.utime(sys.argv[1], (499162500,) * 2)' \"$f.n\"; done; mv '{y}.n' '{y}'; rm '{x}.n'", KILL="1", **W)
     left = temps(d); run(d, "undo"); run(d, "undo"); data = [open(p, "rb").read() for p in (x, y)]; ok(b"v1.0.2" in data and b"v1.0.1" in data, f"a newer file is lost: {data}, temporary files were {len(left)}"); ok(not temps(d), "temporary files after a kill beside an install")
     def three():
         d = new(); x, y = pair(d); z = put(d + "/c/node_modules/k/x"); os.link(z, d + "/c/node_modules/k/2"); os.link(z, d + "/c/node_modules/k/3"); full = snap(d, True, True); run(d, "save", "--apply", d + "/a", d + "/b"); run(d, "save", "--apply", d); return d, x, y, full
     n = 0
     for call in ("unlinkat", "unlink", "openat", "renameat2", "fsync", "write", "syncfs", "linkat"):
         for k in range(1, 70):
-            d, x, y, full = three(); p = run(d, "undo", pre=("strace", "-f", "-o", "/dev/null", "-e", f"inject={call}:signal=SIGKILL:when={k}"))
+            d, x, y, full = three(); p = run(d, "undo", **hit(T, f"{call}", f"SIGKILL", k))
             if p.returncode in (0, 1): break
             n += 1; last = [js(run(d, "undo", "--json")).get("complete") for _ in range(3)]; ok(snap(d, True, True) == full, f"two saves, undo killed at {call} {k}, then {last}: not as before"); ok(not temps(d) and not logs(d), f"two saves, undo killed at {call} {k}: leftovers"); shutil.rmtree(d)
     ok(n > 25, f"only {n} kills")
     for k in range(1, 9):
-        d = new(); a = put(d + "/a/node_modules/k/x"); b = put(d + "/b/node_modules/k/x"); [os.link(a, f"{d}/a/node_modules/k/{i}") for i in range(3)]; [os.link(b, f"{d}/b/node_modules/k/{i}") for i in range(2)]; full = snap(d, True, True); run(d, "save", "--apply", d); run(d, "undo", pre=("strace", "-f", "-o", "/dev/null", "-e", f"inject=renameat2:signal=SIGINT:when={k}")); u = js(run(d, "undo", "--json")); ok(snap(d, True, True) == full, f"Ctrl-C at swap {k} of undo splits links: {u}")
-    d = new(); x, y = pair(d); e = env(d); f = open("/dev/full", "w"); ok(sp.run([B, "save", "--apply", "--json", d], env=e, stdout=f, stderr=-3).returncode == 1 and shared(x, y), "save with a lost answer doesn't exit with 1"); ok(sp.run([B, "undo", "--json"], env=e, stdout=f, stderr=-3).returncode == 1 and not shared(x, y), "undo with a lost answer doesn't exit with 1")
+        d = new(); a = put(d + "/a/node_modules/k/x"); b = put(d + "/b/node_modules/k/x"); [os.link(a, f"{d}/a/node_modules/k/{i}") for i in range(3)]; [os.link(b, f"{d}/b/node_modules/k/{i}") for i in range(2)]; full = snap(d, True, True); run(d, "save", "--apply", d); run(d, "undo", **hit(T, f"renameat2", f"SIGINT", k)); u = js(run(d, "undo", "--json")); ok(snap(d, True, True) == full, f"Ctrl-C at swap {k} of undo splits links: {u}")
+    d = new(); x, y = pair(d); e = env(d); f = no_room(); ok(sp.run([B, "save", "--apply", "--json", d], env=e, stdout=f, stderr=-3).returncode == 1 and shared(x, y), "save with a lost answer doesn't exit with 1"); ok(sp.run([B, "undo", "--json"], env=e, stdout=f, stderr=-3).returncode == 1 and not shared(x, y), "undo with a lost answer doesn't exit with 1")
     G = lambda q, *a: sp.run(["git", "-C", q, *a], check=True, capture_output=True, env={**os.environ, "HOME": T})
     d = new(); x, y = pair(d, "lib/src.js"); G(d + "/a/node_modules/lib", "init"); G(d + "/a/node_modules/lib", "add", "-A"); u, v = pair(d); run(d, "save", "--apply", d); ok(not shared(x, y) and shared(u, v), "a repository inside node_modules")
     for name, how in (("split index", [["update-index", "--split-index"]]), ("index 4", [["update-index", "--index-version", "4"]])):
@@ -236,8 +256,8 @@ def chains():
     for call in ("syncfs", "renameat2", "fsync"):
         for sig in ("SIGINT", "SIGKILL"):
             for k in (1, 2, 5):
-                d, full = world("abx"); go(d, "save", "--apply", d + "/a", d + "/b"); go(d, "save", "--apply", d); go(d, "undo", pre=("strace", "-f", "-o", "/dev/null", "-e", f"inject={call}:signal={sig}:when={k}")); end(d, full, f"two saves, undo cut off by {sig} at {call} {k}")
-                d, full = world("abx"); go(d, "save", "--apply", d + "/a", d + "/b"); go(d, "delete", "--apply", d + "/a", d + "/b", "--keep", d + "/x"); go(d, "undo", pre=("strace", "-f", "-o", "/dev/null", "-e", f"inject={call}:signal={sig}:when={k}")); back = os.path.isfile(f"{d}/b/{K}/7") and os.path.isfile(f"{d}/a/{K}/7") and len(logs(d)) == 2
+                d, full = world("abx"); go(d, "save", "--apply", d + "/a", d + "/b"); go(d, "save", "--apply", d); go(d, "undo", **hit(T, f"{call}", f"{sig}", k)); end(d, full, f"two saves, undo cut off by {sig} at {call} {k}")
+                d, full = world("abx"); go(d, "save", "--apply", d + "/a", d + "/b"); go(d, "delete", "--apply", d + "/a", d + "/b", "--keep", d + "/x"); go(d, "undo", **hit(T, f"{call}", f"{sig}", k)); back = os.path.isfile(f"{d}/b/{K}/7") and os.path.isfile(f"{d}/a/{K}/7") and len(logs(d)) == 2
                 if back: go(d, "undo", "--forget"); end(d, full, f"save, delete, undo cut off by {sig} at {call} {k}, forget")
                 else: end(d, full, f"save, delete, undo cut off by {sig} at {call} {k}")
     # Files that nobody can find any more, with an inode that only a later undo gave them.
@@ -245,7 +265,7 @@ def chains():
     d, full = world("abx", 1); go(d, "save", "--apply", d + "/a", d + "/b"); go(d, "save", "--apply", d); os.chmod(f"{d}/a/{K}/0", 0o600); go(d, "undo"); go(d, "undo"); ok([os.stat(f"{d}/{p}/{K}/0").st_mtime_ns for p in "ab"] == [15 * 10**17, 15 * 10**17 + DAY], "a chmod of a shared file costs its date")
     for at in range(0, 27, 3):
         d, full = world("ab"); go(d, "save", "--apply", d); L = logs(d)[0]; b = bytearray(open(L, "rb").read()); b[at] ^= 1; open(L, "wb").write(b); p = go(d, "undo", "--json"); ok(p.returncode == 1 and js(p)["restored"] == 8 and js(p)["log_whole"] is False, f"a damaged first line at {at}: {p.stdout}")
-    d, _ = world("ab"); go(d, "save", "--apply", "-t1", d, pre=("strace", "-f", "-o", "/dev/null", "-e", "inject=renameat2:signal=SIGKILL:when=2")); ok(temps(d), "nothing was left"); go(d, "undo", "--forget"); ok(not temps(d), "forget leaves temporary files")
+    d, _ = world("ab"); go(d, "save", "--apply", "-t1", d, **hit(T, "renameat2", "SIGKILL", 2)); ok(temps(d), "nothing was left"); go(d, "undo", "--forget"); ok(not temps(d), "forget leaves temporary files")
 def answers():
     d = new(); x, y = pair(d); no = d + "/a/node_modules/no"; os.makedirs(no); os.chmod(no, 0); p = run(d, "save", "--json", d); ok(p.returncode == 0 and js(p).get("unread") == 1 and "no" in p.stderr, "an unreadable folder"); os.chmod(no, 0o755)
     for a in (["save", "--json", "/nope"], ["save", "--json"], ["save", "--json", "--bad", d], ["undo", "--json"], ["undo", "--json", "x"]): p = run(d, *a); ok(p.returncode == 2 and "error" in js(p), f"no JSON error for {a[:3]}")
@@ -267,7 +287,7 @@ def busy():
 def many():
     d = new(); os.makedirs(d + "/a/node_modules"); [put(f"{d}/{'ab'[i % 2]}/node_modules/{i // 1000}/{i}", b"x") for i in range(130000)]; j = js(run(d, "save", "--apply", "--json", d)); ok(j.get("errors") == 0 and 1 < len({os.stat(p).st_ino for p in glob.glob(d + "/*/node_modules/*/*")}) < 5, f"130,000 equal files: {j.get('errors')} errors")
 try:
-    for f in ([globals()[n] for n in sys.argv[2:]] or [rules, stores, left_alone, python, python_audited, python_again, moments, power, second, killed, interrupted, damaged, undo, chains, answers, busy, many]):
+    for f in ([globals()[n] for n in sys.argv[2:]] or [rules, stores, left_alone, python, python_audited, python_again, moments, power, second, gaps, killed, interrupted, damaged, undo, chains, answers, busy, many]):
         t = time.time(); f(); print(f"{f.__name__}: {time.time() - t:.0f} s", file=sys.stderr)
     print(f"{total - fails} of {total} checks passed")
 finally: sp.run(["chmod", "-R", "u+rwX", T]); shutil.rmtree(T)
