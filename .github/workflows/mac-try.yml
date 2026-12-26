@@ -1,0 +1,16 @@
+name: mac-try
+on: {push: {branches: [mac-try]}}
+permissions: {contents: read}
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh && sh install.sh --version 0.0.22
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: clang --version; clang -Wall -Wextra -c src/pass_on.c -o /tmp/x.o; ./build.sh
+      - run: blood test
+      - run: sh tools/mac_probe.sh
+        if: always()

@@ -244,7 +244,9 @@ priv fn print_some(w: [u8]) -> u64 needs { std.os.Libc } {
 }
 
 /// What a search for packages found.
-pub struct Looked { outs: Vec<ScanOut>, files: Vec<FileRec>, found: Found, left: Vec<Left>, warnings: std.bytes.Bytes, threads: u64, uses: Vec<Use>, single: bool }
+pub struct Looked { outs: Vec<ScanOut>, files: Vec<FileRec>, found: Found, left: Vec<Left>, warnings: std.bytes.Bytes, threads: u64, uses: Vec<Use>, single: bool,
+    /// The wall clock from before the search.
+    began: i64 }
 
 /// Whether a folder between the packages and `path` has one of these names in it.
 priv fn between(path: [u8], before: u64, names: Vec<str>) -> bool needs { std.os.Libc } {
@@ -428,7 +430,7 @@ pub fn look(o: WasteOptions, share: bool) -> Result<Looked, str>
     let once: Set<Vec<u8>> = Set.new()
     let kept: Vec<Left> = []
     for l in move left { if once.insert(l.path.view_of().to_vec()) { kept.push(move l) } }
-    .Ok(Looked { outs, files, found, left: kept, warnings, threads: io_threads, uses: settle_uses(move uses), single })
+    .Ok(Looked { outs, files, found, left: kept, warnings, threads: io_threads, uses: settle_uses(move uses), single, began })
 }
 
 pub fn waste_main(args: Vec<std.bytes.Bytes>) -> u8

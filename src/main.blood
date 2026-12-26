@@ -35,22 +35,18 @@ priv fn read_stdin_paths(mut o: Options) needs { std.sys.Stdio } fails { std.sys
     }
 }
 
-/// `O_PATH` of Linux, the same on x86-64 and ARM. It opens a folder that may only be passed through.
-priv const PASS: i32 = 0x20_0000i32
-
 /// The absolute path of a folder that can be read, with symbolic links resolved.
-priv fn dir_path(path: [u8]) -> std.bytes.Bytes needs { std.os.Libc } fails { std.os.Errno } {
+priv fn dir_path(path: [u8]) -> std.bytes.Bytes needs { std.os.Libc, Sys } fails { std.os.Errno } {
     std.os.DirFd.close_quiet(move std.os.DirFd.open_dir_bytes(path)?)
     real_path(path)?
 }
 
 /// The same for any folder that there is.
-priv fn real_path(path: [u8]) -> std.bytes.Bytes needs { std.os.Libc } fails { std.os.Errno } {
-    let d: std.os.DirFd = std.os.DirFd.from_raw(std.os.into_raw(move open_path(path, PASS, 0u32)?))
-    defer std.os.DirFd.close_quiet(move d)
+priv fn real_path(path: [u8]) -> std.bytes.Bytes needs { Sys } fails { std.os.Errno } {
     let buf: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
-    let n: u64 = d.borrow_dir().readlinkat("/proc/self/fd/${d.raw_fd()}", mut buf.slice_mut(0u64, 8192u64))?
-    copy_bytes(buf.view_of()[0u64..n])
+    let n: i64 = Sys.real_path(zeroed_path(path).view_of(), mut buf.slice_mut(0u64, 8192u64))
+    if n < 0i64 { fail std.os.Errno { code: (-n).to_i32() } }
+    copy_bytes(buf.view_of()[0u64..n.to_u64()])
 }
 
 priv fn open_path(path: [u8], flags: i32, mode: u32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
@@ -286,7 +282,7 @@ priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.os.Argv, std.tasks.Tasks = std.tasks.PoolTasks, walk.DarwinBulkSys, PassOn, Sys } {
         std.sys.Process.ignore_sigpipe()
-        if PassOn.cpu_known() == 0i32 { return fault("uname doesn't say aarch64 here, as under linux32; nothing was changed") }
+        if PassOn.cpu_known() == 0i32 { return fault("uname doesn't say that this is a 64-bit ARM, as under linux32; nothing was changed") }
         let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
         if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"waste") { return waste_main(args) }
         if args.len() > 0u64 && std.bytes.eq(args[0u64].view_of(), b"save") { return save_main(args) }

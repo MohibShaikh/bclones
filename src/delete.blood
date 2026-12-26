@@ -5,6 +5,8 @@
 ///   there after the copy has left its place.
 /// - Without `--partly`, a COPY goes as a whole or not at all.
 /// - What goes is in the undo log before it goes.
+/// - While a file goes, nobody can open it for writing, and one that is open for writing stays. Where
+///   the system has no such thing, its content is read once more when it has left its place.
 /// - No path that is worked on may lead through a symbolic link, so a folder that is swapped in the
 ///   meantime can't lead elsewhere.
 /// - Undo believes no name, date or number of a file. It compares the content with a hash.
@@ -90,8 +92,11 @@ priv const ODD_DATE: u8 = 8u8
 /// The folder around a COPY can't be written.
 priv const NO_MOVE: u8 = 9u8
 
+/// A program has it open for writing.
+priv const IN_USE: u8 = 10u8
+
 priv fn stay_reason(why: u8) -> str {
-    if why == ONLY_HERE { "only here" } else if why == OTHER_OWNER { "other owner" } else if why == HAS_ATTRS { "other attributes" } else if why == CHANGED { "changed just now" } else if why == NO_READ { "can't be read" } else if why == NO_WRITE || why == NO_MOVE { "can't be deleted" } else if why == ODD_DATE { "date out of range" } else { "can't be compared" }
+    if why == ONLY_HERE { "only here" } else if why == OTHER_OWNER { "other owner" } else if why == HAS_ATTRS { "other attributes" } else if why == CHANGED { "changed just now" } else if why == NO_READ { "can't be read" } else if why == NO_WRITE || why == NO_MOVE { "can't be deleted" } else if why == ODD_DATE { "date out of range" } else if why == IN_USE { "open in a program" } else { "can't be compared" }
 }
 
 /// Something in folder `folder` of a COPY that isn't in a folder to keep. Without a name it is the folder.
@@ -107,6 +112,8 @@ priv struct Cut { node: u64, from: u64, sources: u64, linked: bool }
 priv struct Snip { worker: u64, at: u64, twin: std.bytes.Bytes }
 
 priv struct Plans {
+    /// The wall clock from before the search.
+    began: i64,
     roots: Vec<Root>, tree: Tree, side: Vec<u32>,
     outs: Vec<ScanOut>, files: Vec<FileRec>, found: Found,
     cuts: Vec<Cut>, sources: Vec<FileRec>, stays: Vec<Stay>,
@@ -192,7 +199,7 @@ priv fn unit_name(name: [u8]) -> bool {
 }
 
 /// The folders from the command line, or what is wrong with them.
-priv fn find_roots(o: DeleteOptions) -> Result<Vec<Root>, str> needs { std.os.Libc } {
+priv fn find_roots(o: DeleteOptions) -> Result<Vec<Root>, str> needs { std.os.Libc, Sys } {
     let roots: Vec<Root> = []
     let stx: std.os.StatxBuf = std.os.zero_statx()
     for i in 0..(o.copies.len() + o.keeps.len()) {
@@ -226,7 +233,7 @@ priv fn find_roots(o: DeleteOptions) -> Result<Vec<Root>, str> needs { std.os.Li
 
 /// What is wrong with the place of the undo log, if it would be in a folder that goes. Looks at the
 /// part of its path that exists.
-priv fn log_would_go(roots: Vec<Root>) -> Option<str> needs { std.sys.Env, std.os.Libc } {
+priv fn log_would_go(roots: Vec<Root>) -> Option<str> needs { std.sys.Env, std.os.Libc, Sys } {
     let .Some(dir) = state_dir() else { return .None }
     let p: std.bytes.Bytes = copy_bytes(dir)
     while p.len() > 1u64 {
@@ -437,7 +444,7 @@ priv fn look_twice(o: DeleteOptions, move roots: Vec<Root>) -> Result<Plans, str
             }
         }
     }
-    let p: Plans = Plans { roots, tree: t, side, outs, files, found, cuts, sources, stays, links, atomic, held: [], stuck: [], keeps: [], shut, warnings: all, threads: gc.threads }
+    let p: Plans = Plans { began, roots, tree: t, side, outs, files, found, cuts, sources, stays, links, atomic, held: [], stuck: [], keeps: [], shut, warnings: all, threads: gc.threads }
     p.settle(o.partly)
     .Ok(p)
 }
@@ -755,6 +762,13 @@ priv fn drop_built(path: [u8], tops: Map<Vec<u8>, std.bytes.Bytes>) -> bool need
     did
 }
 
+/// Whether a program has an open file open for writing, as far as the system tells.
+priv fn written(fd: i32, ino: u64) -> bool needs { Sys } {
+    let h: i32 = Sys.hold(fd, ino)
+    if h == 0i32 { Sys.let_go(fd) }
+    h == 1i32
+}
+
 /// Compares a file that goes with those that stay, until one is equal. Answers 0 and which one that
 /// is, or why it has to stay.
 priv fn check_cut(p: Plans, c: Cut, name: FileRec, bytes: bool, mut m: Buffers, mut dig: Digest, mut attrs: u64, mut which: u64) -> u8 needs { std.os.Libc, Sys } {
@@ -774,6 +788,8 @@ priv fn check_cut(p: Plans, c: Cut, name: FileRec, bytes: bool, mut m: Buffers, 
             if look_at(path.view_of(), mut m) != 0i32 || !same_file(m.stx, name) { CHANGED }
             else if look_at(stay.view_of(), mut m) != 0i32 || !same_file(m.stx, s) { CHANGED }
             else if Sys.is_fixed(fa) != 0i32 { NO_WRITE }
+            // Another name of the file that stays loses nothing.
+            else if (name.ino != s.ino || name.dev != s.dev) && written(fa, name.ino) { IN_USE }
             else if Sys.differ(fa, b.borrow().raw_fd()) != 0i32 { HAS_ATTRS }
             else {
                 attrs = Sys.attrs_of(fa)
@@ -858,8 +874,9 @@ priv fn Spot.end(p: Spot, good: bool, mut unsure: bool) -> i32 needs { std.os.Li
 /// Moves a name aside, makes sure that it is what was compared and that the file that stays is still
 /// there, and deletes it. Answers what stopped it, or 0. `unsure` says that it may be left under
 /// its temporary name. `first`: no name of this file has gone yet, so the time of its last change has
-/// to be the same. After that it isn't, so the last one of several names has to have the hash `dig`.
-priv fn cut_name(path: [u8], r: FileRec, first: bool, dig: Option<Digest>, stay: [u8], s: FileRec, aside: std.bytes.Bytes, mut unsure: bool, mut m: Buffers) -> i32 needs { std.os.Libc, Sys } {
+/// to be the same. With `dig` it also has to have that hash, once it is aside. `held`: nobody can open it
+/// for writing while the system says so for this descriptor. It is -1 if there is no such thing.
+priv fn cut_name(path: [u8], r: FileRec, first: bool, held: i32, dig: Option<Digest>, stay: [u8], s: FileRec, aside: std.bytes.Bytes, mut unsure: bool, mut m: Buffers) -> i32 needs { std.os.Libc, Sys } {
     let seen: i32 = look_at(path, mut m)
     if seen != 0i32 { return seen }
     if first && stx_ctime(m.stx) != r.ctime { return std.os.EBUSY }
@@ -868,8 +885,10 @@ priv fn cut_name(path: [u8], r: FileRec, first: bool, dig: Option<Digest>, stay:
     if code != 0i32 { return code }
     let good: bool = look_at(aside.view_of(), mut m) == 0i32 && m.stx.ino == r.ino && stx_dev(m.stx) == r.dev && m.stx.size == r.size && stx_mtime(m.stx) == r.mtime && same_owner(m.stx, r)
     let same: bool = s.ino == r.ino && s.dev == r.dev
+    let when: i64 = stx_ctime(m.stx)
     if good && !same { if dig is .Some(d) { good = if hash_of(aside.view_of(), r.size, mut m) is .Some(h) { h == d } else { false } } }
     good = good && look_at(stay, mut m) == 0i32 && m.stx.ino == s.ino && stx_dev(m.stx) == s.dev && m.stx.size == s.size && stx_mtime(m.stx) == s.mtime && same_owner(m.stx, s) && (same || stx_ctime(m.stx) == s.ctime)
+    if !same { good = good && look_at(aside.view_of(), mut m) == 0i32 && stx_ctime(m.stx) == when && (held < 0i32 || Sys.holds(held) != 0i32) }
     p.end(good, mut unsure)
 }
 
@@ -973,11 +992,20 @@ priv fn Plans.carry_out(p: Plans, checked: Vec<Checked>, raw: i32, tag: u64, mut
                 let s: FileRec = p.sources[c.from + checked[i].which]
                 path_into(outs, s, mut stay)
                 let went: u64 = 0u64
+                path_into(outs, v[0u64], mut path)
+                // From here on nobody can start to edit it. If it was edited before, the time of its last
+                // change tells, unless that is too close to the search.
+                let fd: i32 = if c.linked { -1i32 } else { Sys.open(zeroed_path(path.view_of()).view_of(), std.os.O_RDONLY | std.os.O_NONBLOCK, 0u32) }
+                defer { if fd >= 0i32 { std.os.close_quiet(move std.os.from_raw(fd)) } }
+                let state: i32 = if fd >= 0i32 { Sys.hold(fd, v[0u64].ino) } else { 2i32 }
+                if state == 1i32 { d.fault(path.view_of(), std.os.EBUSY); d.changed += v.len() - 1u64; continue }
+                let held: i32 = if state == 0i32 { fd } else { -1i32 }
+                let again: bool = held < 0i32 || hot(v[0u64].ctime, p.began)
                 for k in 0..v.len() {
                     if Sys.stopping() != 0i32 { break }
                     path_into(outs, v[k], mut path)
                     let unsure: bool = false
-                    let code: i32 = cut_name(path.view_of(), v[k], k == 0u64, if k > 0u64 && k + 1u64 == v.len() { .Some(checked[i].dig) } else { .None }, stay.view_of(), s, temp_beside(path.view_of(), "d", tag, i, k), mut unsure, mut m)
+                    let code: i32 = cut_name(path.view_of(), v[k], k == 0u64, held, if again && k + 1u64 == v.len() { .Some(checked[i].dig) } else { .None }, stay.view_of(), s, temp_beside(path.view_of(), "d", tag, i, k), mut unsure, mut m)
                     if unsure { d.unsure += 1u64 }
                     if code == 0i32 {
                         went += 1u64
