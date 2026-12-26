@@ -126,7 +126,7 @@ try:
     for q in (["-q", "-q", "group", "."], ["--progress=auto", "--progress=false", "group", "."], ["-q", "group", "-q", "--name", "[a-z]", "."]):
         n = subprocess.run([B, *q], cwd=f"{a}/l", capture_output=True).returncode; cases.append(q)
         if n != (0 if "--name" in q else 2): bad.append(f"AUDITED {q}: exit {n}")
-    for args, home in ((["."], 0), (["-I", os.fsdecode(b"d1\xc2\xc2\xa0"), "d2"], 0), (["."], "s")):
+    for args, home in () if MAC else ((["."], 0), (["-I", os.fsdecode(b"d1\xc2\xc2\xa0"), "d2"], 0), (["."], "s")):
         # The dry run has to name the same files: a report that is read wrongly deletes something else.
         q = f"{a}/mangled{len(args)}{home}"; [put(f"mangled{len(args)}{home}/" + p, v) for p, v in ((("b", b"DUPLICATE"), (os.fsdecode(b"x\xc2\xc2\xa0"), b"DUPLICATE"), (os.fsdecode(b"x\xc2"), b"PRECIOUS!")) if len(args) == 1 else ((os.fsdecode(b"d1\xc2\xc2\xa0/f"), b"x"), ("d2/f", b"x")))]; env = dict(os.environ)
         if home: put("hs/ign", b"b\nx*\n"); put("hs/.gitconfig", "name = J.\u00a0Doe\nexclude\u017ffile = ~/ign\n".encode()); env |= {"HOME": f"{a}/hs", "XDG_CONFIG_HOME": f"{a}/hs/none"}

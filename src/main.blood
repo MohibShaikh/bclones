@@ -183,7 +183,7 @@ priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
         let exists: bool = false
         let odd: bool = false
         let code: i32 = try {
-            cwd.statx_in(z, 0u64, raw.len, std.os.AT_STATX_DONT_SYNC, std.os.STATX_LITE, mut stx)?
+            stat_in(cwd, z, 0u64, raw.len, std.os.AT_STATX_DONT_SYNC, std.os.STATX_LITE, mut stx)?
             exists = true
             if (stx.mode & 0xF000u16) != 0x4000u16 || o.depth > 0u64 { usable += 1u64 }
             if !spinning { spinning = rotational(stx_dev(stx)) }
@@ -203,7 +203,7 @@ priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
                     jobs.push(Job { path: p, base: n, depth: 0u32, root: i.to_u32(), dev: stx_dev(stx), ignores: global.clone() })
                 }
             } else {
-                cwd.statx_in(z, 0u64, raw.len, std.os.AT_SYMLINK_NOFOLLOW | std.os.AT_STATX_DONT_SYNC, STAT_MASK, mut stx)?
+                stat_in(cwd, z, 0u64, raw.len, std.os.AT_SYMLINK_NOFOLLOW | std.os.AT_STATX_DONT_SYNC, STAT_MASK, mut stx)?
                 let (leaf, end) = split_leaf(raw)
                 let name: [u8] = raw[leaf..end]
                 if (stx.mode & 0xF000u16) == 0x8000u16 && stx.size >= o.min && stx.size <= o.max {

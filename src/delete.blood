@@ -280,7 +280,7 @@ priv fn look_twice(o: DeleteOptions, move roots: Vec<Root>) -> Result<Plans, str
         let code: i32 = try {
             let own: std.os.DirFd = std.os.DirFd.open_dir_bytes(p)?
             defer std.os.DirFd.close_quiet(move own)
-            own.borrow_dir().statx_self(STAT_MASK | MOUNT_MASK, mut stx)?
+            stat_self(own, STAT_MASK | MOUNT_MASK, mut stx)?
             0i32
         } catch { std.os.Errno { code } => code }
         if code != 0i32 { return .Err("can't read a folder: ${std.sys.io_of(code, "").kind}") }
@@ -536,7 +536,7 @@ priv fn look_at(path: [u8], mut m: Buffers) -> i32 needs { std.os.Libc, Sys } {
     let dir: std.os.DirFd = std.os.DirFd.from_raw(d)
     defer std.os.DirFd.close_quiet(move dir)
     let (leaf, end) = split_leaf(path)
-    try { dir.statx_in(z, leaf, end - leaf, std.os.AT_SYMLINK_NOFOLLOW, STAT_MASK | BORN_MASK, mut m.stx)?; 0i32 } catch { std.os.Errno { code } => code }
+    try { stat_in(dir, z, leaf, end - leaf, std.os.AT_SYMLINK_NOFOLLOW, STAT_MASK | BORN_MASK, mut m.stx)?; 0i32 } catch { std.os.Errno { code } => code }
 }
 
 /// Asks for the time when something was made, which some file systems know. A new folder can have the

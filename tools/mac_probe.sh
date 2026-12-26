@@ -5,4 +5,4 @@ xattr -l a/node_modules/k/f; ls -leO@ a/node_modules/k; mount; df -T . 2>/dev/nu
 sleep 4
 $b group . ; $b waste . ; $b save . ; $b save --apply .; ls -li */node_modules/k; $b undo --json; ls -li */node_modules/k
 $b delete b --keep a; $b delete --apply --json b --keep a; ls -R; $b undo --json; ls -liR; stat -f '%N %Sm %SB' b b/node_modules
-time $b group /usr/share > /dev/null
+time $b group /usr/share | tail -3; time $b group -A -. ~/.cargo | tail -1
