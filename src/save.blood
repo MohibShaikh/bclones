@@ -180,8 +180,9 @@ priv struct Entry {
     copy: u64,
 }
 
-/// `own`: the same as `kin` for the files that went, by the inode they had.
-priv struct Log { tag: u64, entries: Vec<Entry>, names: Vec<Span>, kin: Kin, own: Kin, damaged: u64, ended: bool, dirty: bool }
+/// `own`: the same as `kin` for the files that went, by the inode they had. `anew`: inodes of files that
+/// a later undo made. They can be the same numbers as before.
+priv struct Log { tag: u64, entries: Vec<Entry>, names: Vec<Span>, kin: Kin, own: Kin, anew: Set<u64>, damaged: u64, ended: bool, dirty: bool }
 
 /// The inodes that a file or folder had one after the other, because undos made it anew, each with a
 /// time. `first` is the one that the log began with. An inode can be of several, on different disks.
@@ -233,7 +234,7 @@ priv fn frame(mut b: std.bytes.Bytes, body: [u8]) {
 }
 
 priv fn read_log(b: [u8]) -> Log {
-    let l: Log = Log { tag: 0u64, entries: [], names: [], kin: Kin.new(), own: Kin.new(), damaged: 0u64, ended: false, dirty: true }
+    let l: Log = Log { tag: 0u64, entries: [], names: [], kin: Kin.new(), own: Kin.new(), anew: Set.new(), damaged: 0u64, ended: false, dirty: true }
     if b.len == 0u64 { return l }
     let head: [u8] = LOG_MAGIC
     if b.len < LOG_HEAD { l.damaged = 1u64; return l }
@@ -278,7 +279,10 @@ priv fn read_log(b: [u8]) -> Log {
                 let tag: u64 = std.bytes.load_u64_le(b, o + 1u64)
                 if tag != l.tag { l.tag = tag; l.damaged += 1u64 }
             }
-            if b[o] == MOVE { l.kin.follow(b, o, o + n); l.own.follow(b, o, o + n) }
+            if b[o] == MOVE { l.kin.follow(b, o, o + n); l.own.follow(b, o, o + n)
+                let q: u64 = o + 1u64
+                while q + 24u64 <= o + n { let _ = l.anew.insert(std.bytes.load_u64_le(b, q + 8u64)); q += 24u64 }
+            }
             at += FRAME + n
             lost = false
             continue
@@ -996,7 +1000,7 @@ priv fn name_of(b: [u8], l: Log, i: u64) -> [u8] { b[l.names[i].off..(l.names[i]
 /// `began`: when the log was made. A younger file with that inode is a new one that got it by chance.
 priv fn is_old(l: Log, e: Entry, s: std.os.StatxBuf, began: i64) -> bool {
     let known: bool = if l.own.time(e.ino, s.ino) is .Some(t) { t == e.mtime } else { false }
-    known && (s.ino != e.ino || born(s) <= began) && unedited(e, s, e.mtime)
+    known && (l.anew.contains(s.ino) || born(s) <= began) && unedited(e, s, e.mtime)
 }
 priv fn unedited(e: Entry, s: std.os.StatxBuf, mtime: i64) -> bool { (s.mode & 0xF000u16) == 0x8000u16 && stx_mtime(s) == mtime && s.size == e.size && (s.mode & 0xFFFu16).to_u32() == e.mode }
 

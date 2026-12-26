@@ -561,7 +561,9 @@ priv fn scan_dir(cfg: ScanCfg, want: Wanted, move job: Job, worker: u32, mut sc:
                 let at: u64 = out.names.len()
                 out.names.push_bytes(sc.names.view_range(a, e))
                 out.names.push_bytes(to)
-                out.links.push(Link { dir: dir_id, name: Span { off: at, len: e - a }, to: Span { off: at + e - a, len: to.len }, ino: it.ino })
+                // Not every system lists the numbers of links.
+                let ino: u64 = if std.os.linux() { it.ino } else { try { stat_in(dir, sc.names, a, e - a, STAT_FLAGS, STAT_MASK, mut sc.stx)?; sc.stx.ino } catch { std.os.Errno { .. } => 0u64 } }
+                out.links.push(Link { dir: dir_id, name: Span { off: at, len: e - a }, to: Span { off: at + e - a, len: to.len }, ino })
                 continue
             }
             if cfg.packages {

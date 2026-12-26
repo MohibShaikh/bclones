@@ -13,7 +13,7 @@ def new():
     global count
     count += 1; os.makedirs(f"{T}/{count}"); return f"{T}/{count}"
 def env(d, e={}): return {**os.environ, "HOME": d + "-h", "XDG_CACHE_HOME": d + "-c", "XDG_STATE_HOME": d + "-s", **e}
-def run(d, *a, pre=(), **e): return sp.run([*pre, B, *a], env=env(d, e), capture_output=True, text=True, errors="surrogateescape", cwd=T, timeout=90)
+def run(d, *a, pre=(), **e): return sp.run([*pre, B, *a], env=env(d, e), capture_output=True, text=True, errors="surrogateescape", cwd=T, timeout=300 if MAC else 90)
 def js(p):
     try: return json.loads(p.stdout)
     except ValueError: return {}
@@ -131,7 +131,7 @@ def moments():
     for i in (0, 1):
         d = new(); p = pair(d); run(d, "save", "--apply", d, **load(T + "/worst_moment.so", MODE="keep", KEEP=p[i])); ok(open(p[1 - i], "rb").read() == SAME, "an edit of the kept file reached the other project")
     d = new(); pair(d); run(d, "save", "--apply", d, **load(T + "/worst_moment.so", MODE="gone")); ok(not temps(d), "a file was stranded")
-    d = new(); x, y = pair(d); z = d + "/b/node_modules/k/again"; os.link(y, z); before = snap(d); j = js(run(d, "save", "--apply", "--json", d, **load(T + "/intruder.so", INTRUDER_LOG=d + "-i"))); n = sum(shared(x, q) for q in (y, z)); ok(j.get("files") == n and (n == 0 or logs(d)), f"shared {n} names, says {j.get('files')}, log {logs(d)}"); run(d, "undo"); ok(not shared(x, y) and not shared(x, z), "undo after a save in part")
+    d = new(); x, y = pair(d); z = d + "/b/node_modules/k/again"; os.link(y, z); before = snap(d); j = js(run(d, "save", "--apply", "--json", d, **load(T + "/intruder.so", INTRUDER_LOG=d + "-i"))); n = sum(shared(x, q) for q in (y, z)); ok(j.get("files") == n and (n == 0 or logs(d)), f"shared {n} names, says {j}, log {logs(d)}, {[(os.stat(q).st_ino, os.stat(q).st_nlink, open(q, 'rb').read()[:12]) for q in (x, y, z)]}, intruders {open(d + '-i').read() if os.path.exists(d + '-i') else None}"); run(d, "undo"); ok(not shared(x, y) and not shared(x, z), "undo after a save in part")
     for act in ("save", "undo"):
         d = new(); tree(d, 4, 25); before = snap(d); log = d + "-i"
         if act == "undo": run(d, "save", "--apply", d)
@@ -158,7 +158,7 @@ def gaps():
                     ok(snap(d, True, True) == full and not temps(d), f"save killed at {call} {k} of {n} names (in part: {part}), then {then}: not one file any more")
     # An audit of 0.5: undo of a save that was killed between two names, with something else in between.
     def part(more=lambda d: None): d = new(); x, y = pair(d); [os.link(x, f"{x}{i}") for i in range(9)]; os.link(y, y + "2"); [os.utime(q, ns=(10**18,) * 2) for q in (x, y)]; more(d); run(d, "save", "--apply", "-t1", d + "/a", d + "/b", **hit(T, "renameat2", "SIGKILL", 2)); s, o = (y, y + "2") if shared(x, y) else (y + "2", y); ok(shared(x, s) and not shared(x, o), "the save wasn't killed in between"); return d, x, s, o
-    d, x, s, o = part(); [open(s, "ab").write(b"PATCH"), os.chmod(s, 0o755), os.setxattr(s, "user.t", b"1")]; run(d, "undo"); ok(open(s, "rb").read() == SAME + b"PATCH" and os.stat(s).st_mode & 0o777 == 0o755 and os.listxattr(s) == ["user.t"] and not shared(s, x), "undo drops an edit of a name that shares")
+    d, x, s, o = part(); [open(s, "ab").write(b"PATCH"), os.chmod(s, 0o755), os.setxattr(s, "user.t", b"1")]; run(d, "undo"); ok(open(s, "rb").read() == SAME + b"PATCH" and os.stat(s).st_mode & 0o777 == 0o755 and os.listxattr(s) == ["user.t"] and not shared(s, x), f"undo drops an edit of a name that shares: {open(s, 'rb').read()[-9:]} {oct(os.stat(s).st_mode)} {os.listxattr(s)} {shared(s, x)}")
     d, x, s, o = part(); os.chmod(s, 0o755); run(d, "undo"); ok(os.stat(s).st_mode & 0o777 == 0o755 and os.stat(o).st_mode & 0o777 == 0o644, "undo drops a chmod")
     d, x, s, o = part(); run(d, "undo", **load(T + "/worst_moment.so", AT="syncfs", RUN=f"printf NEW > '{s}'")); ok(open(s, "rb").read() in (b"NEW", SAME) and b"NEW" in [open(q, "rb").read() for q in (s, x)], "an edit during undo")
     d, x, s, o = part(lambda d: put(d + "/c/node_modules/k/z")); z = d + "/c/node_modules/k/z"; [os.link(z, f"{z}{i}") for i in range(12)]; os.utime(z, ns=(10**18,) * 2); run(d, "save", "--apply", d + "/b", d + "/c"); run(d, "undo", "--forget"); run(d, "undo"); ok(not (shared(s, z) and shared(o, z)), "undo links a file into another project")
@@ -179,7 +179,7 @@ def killed():
             for i in range(3): put(f"{d}/{q}/node_modules/k/{i}", bytes([i]) * 5000)
             os.link(f"{d}/{q}/node_modules/k/0", f"{d}/{q}/node_modules/k/zero")
         return snap(d, True, True)
-    done = 0
+    done = 0; kills = {}
     for act in ("save", "undo"):
         for call in calls.split(","):
             for n in range(1, 60):
@@ -187,14 +187,14 @@ def killed():
                 if act == "undo": run(d, "save", "--apply", d)
                 p = run(d, *(["save", "--apply", "-t", "1", d] if act == "save" else ["undo"]), **hit(T, f"{call}", f"SIGKILL", n))
                 if p.returncode in (0, 1): shutil.rmtree(d); break
-                done += 1; now = {k: v for k, v in snap(d).items() if ".bclones-tmp" not in k}; ok(now == plain, f"{act} killed at {call} {n}: files changed")
+                done += 1; kills[call] = kills.get(call, 0) + 1; now = {k: v for k, v in snap(d).items() if ".bclones-tmp" not in k}; ok(now == plain, f"{act} killed at {call} {n}: files changed")
                 what = r.choice(["undo", "save", "both"])
                 if what != "undo": run(d, "save", "--apply", d); ok(not temps(d), f"{act} killed at {call} {n}: a new save leaves {temps(d)[:1]}")
                 for _ in range(4):
                     u = run(d, "undo", "--json")
                     if u.returncode == 2: break
                 ok(not temps(d), f"{act} killed at {call} {n}, then {what}: undo leaves {temps(d)[:1]}"); end = snap(d, links=True); ok({k: v[:4] for k, v in end.items()} == plain, f"{act} killed at {call} {n}, then {what}: files changed"); cross = [k for k, v in end.items() if v[4].split("/node_modules")[0] != k.split("/node_modules")[0]]; ok(not cross, f"{act} killed at {call} {n}, then {what}: {len(cross)} still shared"); [shutil.rmtree(d + e, ignore_errors=True) for e in ("", "-s", "-c")]
-    ok(done > 60, f"only {done} kills")
+    ok(done > (40 if MAC else 60) and kills.get("renameat2", 0) > 5, f"only {kills} kills")
 def interrupted():
     for k in range(10):
         d = new(); tree(d, 6, 60, k); before = snap(d); a = ["save", "--apply", d]

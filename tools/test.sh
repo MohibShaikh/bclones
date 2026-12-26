@@ -28,5 +28,5 @@ wait
 run ignore python3 tools/ignore_test.py ./bclones "$1" 4000
 run fuzz python3 tools/fuzz.py ./bclones "$1" 40
 bad=0
-for f in "$t"/*.exit; do n=$(basename "$f" .exit); r=$(cat "$f"); k=${LINES_SHOWN:-6}; [ "$r" = 0 ] || { bad=1; k=60; }; echo "== $n (exit $r)"; tail -n "$k" "$t/$n"; done
+for f in "$t"/*.exit; do n=$(basename "$f" .exit); r=$(cat "$f"); k=${LINES_SHOWN:-6}; [ "$r" = 0 ] || { bad=1; k=200; }; echo "== $n (exit $r)"; tail -n "$k" "$t/$n"; done
 exit $bad

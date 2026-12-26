@@ -14,7 +14,7 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: clang --version; clang -Wall -Wextra -c src/pass_on.c -o /tmp/x.o; ./build.sh
       - run: |
-          ls -d ~/.cache/* ~/Library/Caches/* .blood* 2>/dev/null; cp -R . /tmp/again; rm -rf ~/.cache/blood ~/Library/Caches/blood; here=$PWD; cd /tmp/again && rm -f bclones && ./build.sh && cmp bclones "$here/bclones" && echo SAME TWICE
+          cp -R . /tmp/again; rm -rf ~/.cache/blood ~/Library/Caches/blood; here=$PWD; cd /tmp/again && rm -f bclones && ./build.sh && cmp bclones "$here/bclones" && echo SAME TWICE
         if: always()
       - run: blood test
         if: always()
@@ -22,5 +22,5 @@ jobs:
         if: always()
       - run: cargo install fclones --version 0.35.0 --locked --root /tmp/fclones
         if: always()
-      - run: LINES_SHOWN=40 tools/test.sh /tmp/fclones/bin/fclones
+      - run: LINES_SHOWN=60 tools/test.sh /tmp/fclones/bin/fclones
         if: always()

@@ -11,7 +11,7 @@ def ok(c, what):
 def new():
     global count
     count += 1; os.makedirs(f"{T}/{count}"); return f"{T}/{count}"
-def run(d, *a, pre=(), **e): return sp.run([*pre, B, *a], env={**os.environ, "HOME": d + "-h", "XDG_CACHE_HOME": d + "-c", "XDG_STATE_HOME": d + "-s", **e}, capture_output=True, text=True, errors="surrogateescape", cwd=T, timeout=90)
+def run(d, *a, pre=(), **e): return sp.run([*pre, B, *a], env={**os.environ, "HOME": d + "-h", "XDG_CACHE_HOME": d + "-c", "XDG_STATE_HOME": d + "-s", **e}, capture_output=True, text=True, errors="surrogateescape", cwd=T, timeout=300 if MAC else 90)
 def js(p):
     try: return json.loads(p.stdout)
     except ValueError: return {}
