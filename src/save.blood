@@ -49,6 +49,7 @@ pub shareable extern service Sys {
     fn holds(fd: i32) -> i32 = "bclones_holds";
     fn let_go(fd: i32) = "bclones_let_go";
     fn real_path(path: [u8], mut to: [u8]) -> i64 = "bclones_real_path";
+    fn is_clone(dir: i32, name: [u8]) -> i32 = "bclones_is_clone";
     fn catch_stop() = "bclones_catch_stop";
     fn stopping() -> i32 = "bclones_stopping";
 }
@@ -96,6 +97,8 @@ priv fn plan(outs: [ScanOut], files: [FileRec], f: Found) -> Plan {
                 if taken[b - g.first] || !alike(fa, fb) || fb.nlink.to_u64() != nb.count { continue }
                 // The rest gets a copy of its own to share.
                 if links + nb.count > MOST_LINKS.to_u64() { continue }
+                // A clone on a Mac. It shares its space already, and can still be edited on its own.
+                if !std.os.linux() && fb.blocks == 0u64 { continue }
                 links += nb.count
                 taken[b - g.first] = true
                 p.acts.push(Act { keep, dup: b })

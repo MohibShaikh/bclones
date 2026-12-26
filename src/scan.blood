@@ -627,6 +627,7 @@ priv fn scan_dir(cfg: ScanCfg, want: Wanted, move job: Job, worker: u32, mut sc:
                 out.dirs.push(Span { off: out.dir_bytes.len(), len: full })
                 out.dir_bytes.push_bytes(job.path.view_of())
             }
+            if (cfg.packages || cfg.tree) && !std.os.linux() && Sys.is_clone(dir.raw_fd(), sc.names.view_range(a, e + 1u64)) != 0i32 { sc.stx.blocks = 0u64 }
             let off: u64 = out.names.len()
             out.names.push_bytes(sc.names.view_range(a, e))
             out.files.push(FileRec { size: sc.stx.size, dev: stx_dev(sc.stx), ino: sc.stx.ino, name_off: off, name_len: it.len, dir: dir_id, worker, root: job.root, mtime: stx_mtime(sc.stx), ctime: stx_ctime(sc.stx), nlink: sc.stx.nlink, blocks: sc.stx.blocks, uid: sc.stx.uid, gid: sc.stx.gid, mode: sc.stx.mode })

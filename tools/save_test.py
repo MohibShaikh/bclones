@@ -155,6 +155,12 @@ def gaps():
                     if then == "edit": old = [q for q in [y] + [f"{y}{i}" for i in range(n - 1)] if not shared(q, x)]; [open(q, "ab").write(b"MINE") for q in old[:1]]; run(d, "undo"); ok(not old or all(open(q, "rb").read() == SAME + b"MINE" for q in old) and not shared(old[0], x), f"an edit after a save killed at {call} {k}"); continue
                     for _ in range(3): run(d, "undo")
                     ok(snap(d, True, True) == full and not temps(d), f"save killed at {call} {k} of {n} names (in part: {part}), then {then}: not one file any more")
+def mac():
+    """Clones of APFS, which share their space already."""
+    if not MAC: return
+    d = new(); x, y = pair(d); z = d + "/c/node_modules/k/x"; os.makedirs(os.path.dirname(z)); sp.run(["cp", "-c", x, z], check=True); time.sleep(1); n = os.stat(y).st_blocks * 512
+    j = js(run(d, "save", "--json", d)); w = js(run(d, "waste", "--json", d)); ok(j["freeable_bytes"] == n and w["wasted_bytes"] <= 2 * n, f"clones: {j} {w}"); run(d, "save", "--apply", d); ok(not shared(x, z) and (shared(x, y) or shared(z, y)), "a clone was shared, or the copy wasn't"); run(d, "undo"); ok(not shared(x, y) and not shared(z, y), "undo beside a clone")
+    j = js(run(d, "delete", "--json", d + "/c", "--keep", d + "/a")); ok(j["freeable_bytes"] == 0 and j["files"] == 1, f"deleting a clone: {j}")
 def killed():
     calls = "linkat,link,renameat2,unlinkat,unlink,fsync,write,openat,rename"
     def small(d):
@@ -287,7 +293,7 @@ def busy():
 def many():
     d = new(); os.makedirs(d + "/a/node_modules"); [put(f"{d}/{'ab'[i % 2]}/node_modules/{i // 1000}/{i}", b"x") for i in range(130000)]; j = js(run(d, "save", "--apply", "--json", d)); ok(j.get("errors") == 0 and 1 < len({os.stat(p).st_ino for p in glob.glob(d + "/*/node_modules/*/*")}) < 5, f"130,000 equal files: {j.get('errors')} errors")
 try:
-    for f in ([globals()[n] for n in sys.argv[2:]] or [rules, stores, left_alone, python, python_audited, python_again, moments, power, second, gaps, killed, interrupted, damaged, undo, chains, answers, busy, many]):
+    for f in ([globals()[n] for n in sys.argv[2:]] or [rules, stores, left_alone, python, python_audited, python_again, moments, power, second, gaps, mac, killed, interrupted, damaged, undo, chains, answers, busy, many]):
         t = time.time(); f(); print(f"{f.__name__}: {time.time() - t:.0f} s", file=sys.stderr)
     print(f"{total - fails} of {total} checks passed")
 finally: sp.run(["chmod", "-R", "u+rwX", T]); shutil.rmtree(T)

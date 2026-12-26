@@ -18,6 +18,7 @@
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #include <sys/acl.h>
+#include <sys/attr.h>
 #include <sys/mount.h>
 #include <sys/param.h>
 #define flistxattr(fd, to, n) flistxattr(fd, to, n, 0)
@@ -618,6 +619,21 @@ int32_t bclones_write_holes(int32_t fd, const char *data, size_t len, uint64_t a
         i += (size_t)w;
     }
     return 0;
+}
+
+// Whether the file `name` in folder `dir` is a clone on APFS: other files use the same space, so that
+// deleting it frees nothing. `cp -c`, the Finder, pnpm, bun and uv make those.
+int32_t bclones_is_clone(int32_t dir, const char *name, size_t len) {
+    (void)len;
+#if defined __APPLE__ && defined ATTR_CMNEXT_CLONE_REFCNT
+    struct attrlist want = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_RETURNED_ATTRS, .forkattr = ATTR_CMNEXT_CLONE_REFCNT};
+    struct { uint32_t length; attribute_set_t has; uint32_t count; } __attribute__((packed, aligned(4))) got = {0};
+    if (getattrlistat(dir, name, &want, &got, sizeof got, FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED)) return 0;
+    return (got.has.forkattr & ATTR_CMNEXT_CLONE_REFCNT) && got.count > 1;
+#else
+    (void)dir, (void)name;
+    return 0;
+#endif
 }
 
 // Whether the file system of `path` can show files that are also somewhere else: over a network, or
