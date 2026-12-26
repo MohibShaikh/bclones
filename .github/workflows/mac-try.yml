@@ -18,7 +18,7 @@ jobs:
         if: always()
       - run: blood test
         if: always()
-      - run: sh tools/mac_probe.sh
+      - run: sh tools/mac_probe.sh "$PWD/bclones"
         if: always()
       - run: cargo install fclones --version 0.35.0 --locked --root /tmp/fclones
         if: always()

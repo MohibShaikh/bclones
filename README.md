@@ -112,7 +112,7 @@ For Claude Code, if you use it: `mkdir -p ~/.claude/skills && cp -r $f/skills/bc
 
 ## On a Mac
 
-pnpm, bun, uv and the Finder can copy files on a Mac so that the copies share their space until you edit one. Such a file frees nothing, so `save`, `waste`, `delete` and `folders` count it as 0 bytes, and `save` doesn't link it. `group` counts it in full, as fclones does. Files with another access list, tag or Finder flag count as different.
+pnpm, bun, uv and the Finder can copy files on a Mac so that the copies share their space until you edit one. Such a file frees nothing, so `save`, `waste`, `delete` and `folders` count it as 0 bytes, and `save` doesn't link it. `group` counts it in full, as fclones does. Files with another access list, tag or Finder flag count as different. `save` needs APFS, and `delete` needs APFS or HFS+. On other disks, such as USB sticks with ExFAT, they report errors and change nothing.
 
 ## Build and test
 
