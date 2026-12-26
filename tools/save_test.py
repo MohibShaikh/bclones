@@ -228,8 +228,9 @@ def power():
     ok(len(swap) == 5 and len(wrote) >= 5 and any(max(wrote) < i < swap[0] for i in sync), "undo: copies change places before they are on the disk"); ok(gone and any(swap[-1] < i < gone[0] for i in sync), "undo: the log goes before the names are on the disk")
 def second():
     """Findings of the audit of 0.2."""
+    # If the program still has the file open when undo tries again, undo leaves it to the next run, and says so.
     W = load(T + "/worst_moment.so", MODE="run")
-    d = new(); x, y = pair(d); run(d, "save", "--apply", d); u = js(run(d, "undo", "--json", RUN=f"echo EDIT >> '{x}'", **W)); ok(not shared(x, y) and u["complete"] is True, f"an edit during undo: shared {shared(x, y)}, {u}"); ok(b"EDIT" in open(x, "rb").read(), "the edit is lost")
+    d = new(); x, y = pair(d); run(d, "save", "--apply", d); u = js(run(d, "undo", "--json", RUN=f"echo EDIT >> '{x}'", **W)); u = u if u["complete"] else js(run(d, "undo", "--json")); ok(not shared(x, y) and u["complete"] is True, f"an edit during undo: shared {shared(x, y)}, {u}"); ok(b"EDIT" in open(x, "rb").read(), "the edit is lost")
     for name, how in (("node_modules renamed", lambda d: [os.rename(f"{d}/{p}/node_modules", f"{d}/{p}/nm.old") for p in "ab"]), ("a project replaced", lambda d: (os.rename(d + "/b", d + "/b-old"), os.mkdir(d + "/b"))), ("moved and installed again", lambda d: (os.rename(d + "/b", d + "/b-old"), pair(d, ps="b"))), ("linked by somebody else", lambda d: os.link(d + "/a/node_modules/k/x", d + "/mine"))):
         d = new(); pair(d); run(d, "save", "--apply", d); how(d); p = run(d, "undo", "--json"); ok(p.returncode == 1 and js(p)["complete"] is False and logs(d), f"undo counts as complete: {name}")
     d = new(); c = d + "/.cache/yarn/v6"; x = put(c + "/npm-k-1/node_modules/k/x"); put(c + "/npm-k-1/node_modules/k/.yarn-metadata.json", b"{}"); z = put(d + "/yc/npm-k-1/node_modules/k/x"); put(d + "/yc/npm-k-1/node_modules/k/.yarn-metadata.json", b"{}"); a, b = pair(d); run(d, "save", "--apply", d); ok(os.stat(x).st_nlink == 1 and os.stat(z).st_nlink == 1 and shared(a, b), "the cache of Yarn 1 was shared")
