@@ -1,6 +1,6 @@
 """Tries to make save and undo lose, change or misreport something, in folders of its own.
 usage: save_test.py BCLONES. Needs cc, git and strace."""
-import glob, hashlib, json, os, random, shutil, signal, stat, subprocess as sp, sys, tempfile, threading, time
+import glob, hashlib, json, os, random, resource, shutil, signal, stat, subprocess as sp, sys, tempfile, threading, time
 from system import MAC, ODD, build, copy as copied, dated, folder, full as no_room, hit, load
 B = os.path.abspath(sys.argv[1]); here = os.path.dirname(os.path.abspath(__file__)); T = folder("bsave-"); r = random.Random(int(os.environ.get("SEED", "1"))); fails = total = count = 0
 build(T, "worst_moment", "intruder", *["inject"] * MAC)
@@ -142,10 +142,11 @@ def gaps():
     open(T + "/edit.py", "w").write("import os, sys\np = sys.argv[1]; s = os.stat(p); f = open(p, 'r+b'); f.write(b'Z' * len(open(p, 'rb').read())); f.close(); os.utime(p, ns=(s.st_atime_ns, s.st_mtime_ns))\n"); ds = []
     for old in (True, False):
         for side in (0, 1):
-            for wait in ("", "& sleep .3"): d = new(); ds.append((d, pair(d), old, side, wait))
+            for wait in ("", "& sleep .3"):
+                for free in ({}, dict(NO_LEASE="1"))[:2 - MAC]: d = new(); ds.append((d, pair(d), old, side, wait, free))
         if old: time.sleep(3.2)
-    for d, p, old, side, wait in ds:
-        run(d, "save", "--apply", d, **load(T + "/worst_moment.so", MODE="run", RUN=f"{sys.executable} '{T}/edit.py' '{p[side]}' {wait}")); time.sleep(.5); ok({open(q, "rb").read() for q in p} == {SAME, b"Z" * len(SAME)} and open(p[side], "rb").read() != SAME, f"an edit of file {side}, old {old}, {wait}"); ok(not temps(d), "an edit leaves temporary files")
+    for d, p, old, side, wait, free in ds:
+        run(d, "save", "--apply", d, **load(T + "/worst_moment.so", MODE="run", **free, RUN=f"{sys.executable} '{T}/edit.py' '{p[side]}' {wait}")); time.sleep(.5); ok({open(q, "rb").read() for q in p} == {SAME, b"Z" * len(SAME)} and open(p[side], "rb").read() != SAME, f"an edit of file {side}, old {old}, {wait}, {free}"); ok(not temps(d), "an edit leaves temporary files")
     for n in (2, 3):
         for call in ("renameat2", "unlinkat,unlink"):
             for k in range(1, n + 1):
@@ -155,6 +156,16 @@ def gaps():
                     if then == "edit": old = [q for q in [y] + [f"{y}{i}" for i in range(n - 1)] if not shared(q, x)]; [open(q, "ab").write(b"MINE") for q in old[:1]]; run(d, "undo"); ok(not old or all(open(q, "rb").read() == SAME + b"MINE" for q in old) and not shared(old[0], x), f"an edit after a save killed at {call} {k}"); continue
                     for _ in range(3): run(d, "undo")
                     ok(snap(d, True, True) == full and not temps(d), f"save killed at {call} {k} of {n} names (in part: {part}), then {then}: not one file any more")
+    # An audit of 0.5: undo of a save that was killed between two names, with something else in between.
+    def part(more=lambda d: None): d = new(); x, y = pair(d); [os.link(x, f"{x}{i}") for i in range(9)]; os.link(y, y + "2"); [os.utime(q, ns=(10**18,) * 2) for q in (x, y)]; more(d); run(d, "save", "--apply", "-t1", d + "/a", d + "/b", **hit(T, "renameat2", "SIGKILL", 2)); s, o = (y, y + "2") if shared(x, y) else (y + "2", y); ok(shared(x, s) and not shared(x, o), "the save wasn't killed in between"); return d, x, s, o
+    d, x, s, o = part(); [open(s, "ab").write(b"PATCH"), os.chmod(s, 0o755), os.setxattr(s, "user.t", b"1")]; run(d, "undo"); ok(open(s, "rb").read() == SAME + b"PATCH" and os.stat(s).st_mode & 0o777 == 0o755 and os.listxattr(s) == ["user.t"] and not shared(s, x), "undo drops an edit of a name that shares")
+    d, x, s, o = part(); os.chmod(s, 0o755); run(d, "undo"); ok(os.stat(s).st_mode & 0o777 == 0o755 and os.stat(o).st_mode & 0o777 == 0o644, "undo drops a chmod")
+    d, x, s, o = part(); run(d, "undo", **load(T + "/worst_moment.so", AT="syncfs", RUN=f"printf NEW > '{s}'")); ok(open(s, "rb").read() in (b"NEW", SAME) and b"NEW" in [open(q, "rb").read() for q in (s, x)], "an edit during undo")
+    d, x, s, o = part(lambda d: put(d + "/c/node_modules/k/z")); z = d + "/c/node_modules/k/z"; [os.link(z, f"{z}{i}") for i in range(12)]; os.utime(z, ns=(10**18,) * 2); run(d, "save", "--apply", d + "/b", d + "/c"); run(d, "undo", "--forget"); run(d, "undo"); ok(not (shared(s, z) and shared(o, z)), "undo links a file into another project")
+    d = new(); x, y = pair(d); os.link(x, x + "2"); os.link(x, x + "3"); os.link(y, y + "2"); [os.utime(q, ns=(10**18,) * 2) for q in (x, y)]; run(d, "save", "--apply", d); os.unlink(y + "2"); put(y + "2", t=10**18); os.link(y + "2", d + "/mine"); run(d, "undo"); ok(not shared(y, d + "/mine"), "undo links to a new file that has the inode")
+    # The kept file is edited after the comparison, and the computer stops right after the change of places.
+    d = new(); x, y = pair(d); os.link(x, x + "2"); time.sleep(.05); run(d, "save", "--apply", "-t1", d, KILL="1", **load(T + "/worst_moment.so", MODE="run", NO_LEASE="1", RUN=f"{sys.executable} '{T}/edit.py' '{x}'")); run(d, "undo"); run(d, "undo"); ok(SAME in [open(q, "rb").read() for q in (x, y)] and not temps(d), "the only copy of the old text is gone")
+    d = new(); [pair(d, f"k/{i}", b"%d" % i * 9) for i in range(2000)]; p = sp.run([B, "save", "--apply", "--json", d], env=env(d), capture_output=True, text=True, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (24, 24))); ok(js(p).get("files") == 2000 and p.returncode == 0, f"24 open files: {p.stdout}")
 def mac():
     """Clones of APFS, which share their space already."""
     if not MAC: return

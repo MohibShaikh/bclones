@@ -52,7 +52,11 @@ jobs:
       - run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh && sh install.sh --version 0.0.22
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - run: ./build.sh && ./bclones --version && blood test
+      # Twice, in two places and with an empty cache, because a release has to be the same each time.
+      - run: |
+          cp -R . /tmp/again && ./build.sh && ./bclones --version && blood test
+          rm -rf ~/.cache/blood ~/Library/Caches/blood
+          cd /tmp/again && ./build.sh && cmp bclones "$OLDPWD/bclones"
       # The release has this very file. Upload keeps no permissions, so tools/test.sh runs on the one here.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

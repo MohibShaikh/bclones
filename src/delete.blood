@@ -12,7 +12,7 @@
 /// - Undo believes no name, date or number of a file. It compares the content with a hash.
 namespace bclones
 
-pub const DELETE_HELP: str = "bclones delete: delete a folder if everything in it is also in another one\n\nusage: bclones delete [--apply] [--partly] [--json] COPY... --keep ORIGINAL\n\n      --keep ORIGINAL  the folder that stays. Can be given several times\n      --apply          do it. Without this, delete only says what it would do\n      --partly         if a COPY has something of its own, delete the rest of it\n      --json           one JSON object, also for errors\n      --top N          number of files to list that are only in a COPY (default 10)\n      --cache          remember hashes. Bytes are compared before a change anyway\n  -t, --threads N      number of threads\n\nA file is in ORIGINAL if a file there has the same content, whatever its name. Symbolic\nlinks, empty files and empty folders have to be at the same place in it. Hidden and\nignored files count too. If one thing is only in COPY, nothing of COPY is deleted.\n\nWith --partly, the rest goes. But a git repository, a node_modules folder and a Python\nenvironment in COPY still go as a whole or not at all.\n\nIf ORIGINAL is inside COPY, or COPY inside ORIGINAL, the inner folder is what you said\nabout it.\n\nbclones undo makes everything again from ORIGINAL, with names, dates, permissions and\nhard links between the deleted files. It needs the files in ORIGINAL as they are now.\nIf you change or delete one, undo can't bring back its copy, and says so. A file that\nwas also a hard link to something elsewhere comes back as a file of its own.\n\nLeft alone: files and folders of other owners, folders that can't be written, and files\nwhose attributes, such as access lists, differ from those in ORIGINAL. A COPY that is a\nsymbolic link is refused, so that nothing goes that you didn't name.\n\nCtrl-C stops it between two files.\n\nexit status: 0 done, 1 done in part or the answer was lost, 2 nothing done\n"
+pub const DELETE_HELP: str = "bclones delete: delete a folder if everything in it is also in another one\n\nusage: bclones delete [--apply] [--partly] [--json] COPY... --keep ORIGINAL\n\n      --keep ORIGINAL  the folder that stays. Can be given several times\n      --apply          do it. Without this, delete only says what it would do\n      --partly         if a COPY has something of its own, delete the rest of it\n      --json           one JSON object, also for errors\n      --top N          number of files to list that are only in a COPY (default 10)\n      --cache          remember hashes. Bytes are compared before a change anyway\n  -t, --threads N      number of threads\n\nA file is in ORIGINAL if a file there has the same content, whatever its name. Symbolic\nlinks, empty files and empty folders have to be at the same place in it. Hidden and\nignored files count too. If one thing is only in COPY, nothing of COPY is deleted.\n\nWith --partly, the rest goes. But a git repository, a node_modules folder and a Python\nenvironment in COPY still go as a whole or not at all.\n\nIf ORIGINAL is inside COPY, or COPY inside ORIGINAL, the inner folder is what you said\nabout it.\n\nbclones undo makes everything again from ORIGINAL, with names, dates, permissions and\nhard links between the deleted files. It needs the files in ORIGINAL as they are now.\nIf you change or delete one, undo can't bring back its copy, and says so. A file that\nwas also a hard link to something elsewhere comes back as a file of its own.\n\nLeft alone: files and folders of other owners, folders that can't be written, files that a\nprogram has open for writing, where the system tells, and files whose attributes, such as\naccess lists, differ from those in ORIGINAL. A COPY that is a symbolic link is refused,\nso that nothing goes that you didn't name.\n\nCtrl-C stops it between two files.\n\nexit status: 0 done, 1 done in part or the answer was lost, 2 nothing done\n"
 
 priv struct DeleteOptions { copies: Vec<std.bytes.Bytes> = [], keeps: Vec<std.bytes.Bytes> = [], apply: bool = false, partly: bool = false, json: bool = false, cache: bool = false, top: u64 = 10u64, threads: u64 = 0u64 }
 
@@ -444,7 +444,9 @@ priv fn look_twice(o: DeleteOptions, move roots: Vec<Root>) -> Result<Plans, str
             }
         }
     }
-    let p: Plans = Plans { began, roots, tree: t, side, outs, files, found, cuts, sources, stays, links, atomic, held: [], stuck: [], keeps: [], shut, warnings: all, threads: gc.threads }
+    // Each thread has up to six files or folders open.
+    let most: u64 = std.num.max(gc.open_files, 24u64) / 6u64 - 2u64
+    let p: Plans = Plans { began, roots, tree: t, side, outs, files, found, cuts, sources, stays, links, atomic, held: [], stuck: [], keeps: [], shut, warnings: all, threads: std.num.min(gc.threads, most) }
     p.settle(o.partly)
     .Ok(p)
 }
@@ -789,7 +791,7 @@ priv fn check_cut(p: Plans, c: Cut, name: FileRec, bytes: bool, mut m: Buffers, 
             else if look_at(stay.view_of(), mut m) != 0i32 || !same_file(m.stx, s) { CHANGED }
             else if Sys.is_fixed(fa) != 0i32 { NO_WRITE }
             // Another name of the file that stays loses nothing.
-            else if (name.ino != s.ino || name.dev != s.dev) && written(fa, name.ino) { IN_USE }
+            else if (name.ino != s.ino || name.dev != s.dev) && (written(fa, name.ino) || written(b.borrow().raw_fd(), s.ino)) { IN_USE }
             else if Sys.differ(fa, b.borrow().raw_fd()) != 0i32 { HAS_ATTRS }
             else {
                 attrs = Sys.attrs_of(fa)
@@ -874,9 +876,9 @@ priv fn Spot.end(p: Spot, good: bool, mut unsure: bool) -> i32 needs { std.os.Li
 /// Moves a name aside, makes sure that it is what was compared and that the file that stays is still
 /// there, and deletes it. Answers what stopped it, or 0. `unsure` says that it may be left under
 /// its temporary name. `first`: no name of this file has gone yet, so the time of its last change has
-/// to be the same. With `dig` it also has to have that hash, once it is aside. `held`: nobody can open it
-/// for writing while the system says so for this descriptor. It is -1 if there is no such thing.
-priv fn cut_name(path: [u8], r: FileRec, first: bool, held: i32, dig: Option<Digest>, stay: [u8], s: FileRec, aside: std.bytes.Bytes, mut unsure: bool, mut m: Buffers) -> i32 needs { std.os.Libc, Sys } {
+/// to be the same. `sure`: the descriptors of both, if nobody can open them for writing, and whether they
+/// have to be read again. Then the last name of this file and the one that stays have to have hash `dig`.
+priv fn cut_name(path: [u8], r: FileRec, first: bool, last: bool, sure: Sure, dig: Digest, stay: [u8], s: FileRec, aside: std.bytes.Bytes, mut unsure: bool, mut m: Buffers) -> i32 needs { std.os.Libc, Sys } {
     let seen: i32 = look_at(path, mut m)
     if seen != 0i32 { return seen }
     if first && stx_ctime(m.stx) != r.ctime { return std.os.EBUSY }
@@ -886,9 +888,14 @@ priv fn cut_name(path: [u8], r: FileRec, first: bool, held: i32, dig: Option<Dig
     let good: bool = look_at(aside.view_of(), mut m) == 0i32 && m.stx.ino == r.ino && stx_dev(m.stx) == r.dev && m.stx.size == r.size && stx_mtime(m.stx) == r.mtime && same_owner(m.stx, r)
     let same: bool = s.ino == r.ino && s.dev == r.dev
     let when: i64 = stx_ctime(m.stx)
-    if good && !same { if dig is .Some(d) { good = if hash_of(aside.view_of(), r.size, mut m) is .Some(h) { h == d } else { false } } }
+    // Somebody else may have deleted the other names.
+    let alone: bool = last || m.stx.nlink == 1u32
+    if good && !same {
+        good = still_held(sure)
+        if good && sure.bytes && alone { good = (if hash_of(aside.view_of(), r.size, mut m) is .Some(h) { h == dig } else { false }) && still_held(sure) && (if hash_of(stay, r.size, mut m) is .Some(h) { h == dig } else { false }) }
+    }
     good = good && look_at(stay, mut m) == 0i32 && m.stx.ino == s.ino && stx_dev(m.stx) == s.dev && m.stx.size == s.size && stx_mtime(m.stx) == s.mtime && same_owner(m.stx, s) && (same || stx_ctime(m.stx) == s.ctime)
-    if !same { good = good && look_at(aside.view_of(), mut m) == 0i32 && stx_ctime(m.stx) == when && (held < 0i32 || Sys.holds(held) != 0i32) }
+    if !same { good = good && look_at(aside.view_of(), mut m) == 0i32 && stx_ctime(m.stx) == when && still_held(sure) }
     p.end(good, mut unsure)
 }
 
@@ -995,17 +1002,21 @@ priv fn Plans.carry_out(p: Plans, checked: Vec<Checked>, raw: i32, tag: u64, mut
                 path_into(outs, v[0u64], mut path)
                 // From here on nobody can start to edit it. If it was edited before, the time of its last
                 // change tells, unless that is too close to the search.
-                let fd: i32 = if c.linked { -1i32 } else { Sys.open(zeroed_path(path.view_of()).view_of(), std.os.O_RDONLY | std.os.O_NONBLOCK, 0u32) }
-                defer { if fd >= 0i32 { std.os.close_quiet(move std.os.from_raw(fd)) } }
-                let state: i32 = if fd >= 0i32 { Sys.hold(fd, v[0u64].ino) } else { 2i32 }
-                if state == 1i32 { d.fault(path.view_of(), std.os.EBUSY); d.changed += v.len() - 1u64; continue }
-                let held: i32 = if state == 0i32 { fd } else { -1i32 }
-                let again: bool = held < 0i32 || hot(v[0u64].ctime, p.began)
+                // The same for the one that stays. Two names of one file need none of this.
+                let same: bool = s.ino == v[0u64].ino && s.dev == v[0u64].dev
+                let fa: i32 = if same { -1i32 } else { Sys.open(zeroed_path(path.view_of()).view_of(), std.os.O_RDONLY | std.os.O_NONBLOCK, 0u32) }
+                defer { if fa >= 0i32 { std.os.close_quiet(move std.os.from_raw(fa)) } }
+                let fb: i32 = if same { -1i32 } else { Sys.open(zeroed_path(stay.view_of()).view_of(), std.os.O_RDONLY | std.os.O_NONBLOCK, 0u32) }
+                defer { if fb >= 0i32 { std.os.close_quiet(move std.os.from_raw(fb)) } }
+                let ha: i32 = if fa >= 0i32 { Sys.hold(fa, v[0u64].ino) } else { 2i32 }
+                let hb: i32 = if fb >= 0i32 { Sys.hold(fb, s.ino) } else { 2i32 }
+                if ha == 1i32 || hb == 1i32 { d.fault(path.view_of(), std.os.EBUSY); d.changed += v.len() - 1u64; continue }
+                let sure: Sure = Sure { a: if ha == 0i32 { fa } else { -1i32 }, b: if hb == 0i32 { fb } else { -1i32 }, bytes: ha != 0i32 || hb != 0i32 || hot(v[0u64].ctime, p.began) || hot(s.ctime, p.began) }
                 for k in 0..v.len() {
                     if Sys.stopping() != 0i32 { break }
                     path_into(outs, v[k], mut path)
                     let unsure: bool = false
-                    let code: i32 = cut_name(path.view_of(), v[k], k == 0u64, held, if again && k + 1u64 == v.len() { .Some(checked[i].dig) } else { .None }, stay.view_of(), s, temp_beside(path.view_of(), "d", tag, i, k), mut unsure, mut m)
+                    let code: i32 = cut_name(path.view_of(), v[k], k == 0u64, k + 1u64 == v.len(), sure, checked[i].dig, stay.view_of(), s, temp_beside(path.view_of(), "d", tag, i, k), mut unsure, mut m)
                     if unsure { d.unsure += 1u64 }
                     if code == 0i32 {
                         went += 1u64
@@ -1014,7 +1025,8 @@ priv fn Plans.carry_out(p: Plans, checked: Vec<Checked>, raw: i32, tag: u64, mut
                     }
                     d.fault(path.view_of(), code)
                     // The other names are the same file, and what stopped this one counts for them too.
-                    if k == 0u64 { d.changed += v.len() - 1u64; break }
+                    // Or somebody waits to edit it.
+                    if k == 0u64 || !still_held(sure) { d.changed += v.len() - 1u64 - k; break }
                 }
                 d.sum.files += went
                 if went == v[0u64].nlink.to_u64() { d.sum.bytes += v[0u64].blocks * 512u64 }
@@ -1260,7 +1272,8 @@ priv fn make_again(source: [u8], temp: [u8], x: Lost, mut m: Buffers) -> bool ne
     defer std.os.close_quiet(move src)
     // Attributes that the kept file lost can't come back, and those that it got since don't belong.
     let has: u64 = if source.len > 0u64 { Sys.attrs_of(src.borrow().raw_fd()) } else { 0u64 }
-    if x.attrs != 0u64 && has != x.attrs { return false }
+    // Before 0.5, 1 also stood for a file with nothing but the label of SELinux.
+    if x.attrs != 0u64 && has != x.attrs && !(x.attrs == 1u64 && has == 0u64) { return false }
     let copy: bool = source.len > 0u64 && has == x.attrs
     let _ = remove(temp)
     let dst: std.os.Fd = open_at(temp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600u32)?
@@ -1292,6 +1305,8 @@ priv fn make_again(source: [u8], temp: [u8], x: Lost, mut m: Buffers) -> bool ne
             let (s, ns) = split_time(x.mtime)
             let when: std.os.Timespec = std.os.Timespec { sec: s, nsec: ns }
             std.os.futimens(to, std.os.FileTimes { access: when, modified: when })?
+            let list: i32 = if copy { Sys.copy_list(src.borrow().raw_fd(), to) } else { 0i32 }
+            if list != 0i32 { fail std.os.Errno { code: list } }
         }
     } catch { e => { let _ = remove(temp); fail e } }
     if !good { let _ = remove(temp) }

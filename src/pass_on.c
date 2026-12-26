@@ -36,12 +36,13 @@ static int own_file(struct stat *s) {
     uint32_t n = sizeof path;
     return _NSGetExecutablePath(path, &n) || stat(path, s);
 }
-// The system sets this itself, and nobody can take it away or copy it.
-static int by_system(const char *name) { return !strcmp(name, "com.apple.provenance"); }
+// The system sets these itself, and nobody can take them away or copy them.
+static int by_system(const char *name) { return !strcmp(name, "com.apple.provenance") || !strcmp(name, "com.apple.macl"); }
 static int label(const char *name) { return by_system(name); }
-static int fixed(int fd) { struct stat s; return !fstat(fd, &s) && (s.st_flags & UNCHANGEABLE); }
+static int fixed(int fd) { struct stat s; return fstat(fd, &s) || (s.st_flags & UNCHANGEABLE); }
 // fsync() alone leaves the data in the memory of the disk. Not every file system can do more.
-static int to_disk(int fd) { return fcntl(fd, F_FULLFSYNC) ? fsync(fd) : 0; }
+static int none_here(int code) { return code == ENOTSUP || code == ENOTTY || code == EINVAL; }
+static int to_disk(int fd) { return !fcntl(fd, F_FULLFSYNC) ? 0 : none_here(errno) ? fsync(fd) : -1; }
 #else
 #include <linux/openat2.h>
 #include <sys/statfs.h>
@@ -205,7 +206,9 @@ int32_t bclones_rename_free(const char *a, size_t a_len, const char *b, size_t b
 // Gives a new file the access list and the flags of `from`, or none if that is -1.
 static int copy_list(int from, int to) {
 #ifdef __APPLE__
-    acl_t a = from < 0 ? 0 : acl_get_fd_np(from, ACL_TYPE_EXTENDED), has = acl_get_fd_np(to, ACL_TYPE_EXTENDED);
+    acl_t a = from < 0 ? 0 : acl_get_fd_np(from, ACL_TYPE_EXTENDED);
+    if (from >= 0 && !a && errno != ENOENT && errno != ENOTSUP) return errno;
+    acl_t has = acl_get_fd_np(to, ACL_TYPE_EXTENDED);
     int code = 0;
     if (a || has) {
         acl_t set = a ? a : acl_init(1);
@@ -213,8 +216,11 @@ static int copy_list(int from, int to) {
         if (set) acl_free(set);
     }
     if (has) acl_free(has);
-    uint32_t flags = from < 0 ? 0 : flags_of(from);
-    if (!code && flags != flags_of(to) && fchflags(to, flags)) code = errno;
+    // Never one that would keep us from giving the file its name.
+    struct stat s;
+    uint32_t flags = from < 0 ? 0 : flags_of(from) & UF_SETTABLE & ~(uint32_t)UNCHANGEABLE;
+    if (!code && fstat(to, &s)) code = errno;
+    if (!code && flags != (s.st_flags & ~(uint32_t)STORED) && fchflags(to, flags | (s.st_flags & STORED))) code = errno;
     return code;
 #else
     (void)from, (void)to;
@@ -223,7 +229,8 @@ static int copy_list(int from, int to) {
 }
 
 // Gives a new file the extended attributes of another, and takes away others that it got from its
-// folder. Returns an errno, or 0. The system sets security labels by itself.
+// folder. Returns an errno, or 0. The system sets security labels by itself. Not its access list on
+// macOS, which could forbid the rest.
 int32_t bclones_copy_xattrs(int32_t from, int32_t to) {
     char names[4096], value[4096];
     ssize_t n = names_of(to, names, sizeof names);
@@ -237,8 +244,10 @@ int32_t bclones_copy_xattrs(int32_t from, int32_t to) {
         if (v < 0) return errno;
         if (fsetxattr(to, p, value, (size_t)v, 0) && !by_system(p)) return errno;
     }
-    return copy_list(from, to);
+    return copy_list(-1, to);
 }
+// That comes last.
+int32_t bclones_copy_list(int32_t from, int32_t to) { return copy_list(from, to); }
 
 // Gives a file the owner and group of another. Returns an errno, or 0.
 int32_t bclones_copy_owner(int32_t from, int32_t to) {
@@ -284,8 +293,14 @@ int32_t bclones_sync_disk(const char *path, size_t len) {
 #ifdef __APPLE__
     int code = sync_volume_np(path, SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT);
     if (code < 0) code = errno;
-    // A file system that has no such thing.
-    if (code == ENOTSUP || code == EINVAL) sync(), code = 0;
+    if (!none_here(code)) return code;
+    // A file system that can't do both in one step: first out of memory, then out of the disk's memory.
+    code = sync_volume_np(path, SYNC_VOLUME_WAIT);
+    if (code) return code < 0 ? errno : code;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return errno;
+    code = to_disk(fd) ? errno : 0;
+    close(fd);
     return code;
 #else
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -339,10 +354,12 @@ static int parent_of(const char *path, const char **leaf) {
     if (!dir) return -ENOMEM;
 #ifdef __APPLE__
     int fd = open(dir, PASS | O_NOFOLLOW_ANY | O_CLOEXEC);
+    if (fd < 0 && errno == ENAMETOOLONG) {
 #else
     struct open_how how = {.flags = O_PATH | O_DIRECTORY | O_CLOEXEC, .resolve = RESOLVE_NO_SYMLINKS};
     int fd = (int)syscall(SYS_openat2, AT_FDCWD, dir, &how, sizeof how);
     if (fd < 0 && (errno == ENOSYS || errno == EPERM || errno == ENAMETOOLONG)) {
+#endif
         // An older kernel, or a container that forbids the call: one folder after the other.
         fd = open("/", PASS | O_CLOEXEC);
         for (char *at = 0, *p = strtok_r(dir, "/", &at); p && fd >= 0; p = strtok_r(0, "/", &at)) {
@@ -352,7 +369,6 @@ static int parent_of(const char *path, const char **leaf) {
             errno = code;
         }
     }
-#endif
     int code = errno;
     free(dir);
     return fd < 0 ? -code : fd;
@@ -505,19 +521,20 @@ uint64_t bclones_attrs_of(int32_t fd) {
     ssize_t n = names_of(fd, names, sizeof names);
     if (n < 0) return 1;
     uint64_t all = 0, start = 14695981039346656037u;
+    int any = 0;
     for (char *p = names; p < names + n; p += strlen(p) + 1) {
         if (label(p)) continue;
         ssize_t v = value_of(fd, p, value, sizeof value);
         // The order of the names means nothing.
-        all += mix(mix(start ^ (uint64_t)v, p, strlen(p)), value, v > 0 ? (size_t)v : 0) | 1;
+        all += mix(mix(start ^ (uint64_t)v, p, strlen(p)), value, v > 0 ? (size_t)v : 0) | 1, any = 1;
     }
     int bad = 0;
     char *list = access_list(fd, &bad);
-    if (list || bad) all += mix(start, list ? list : "?", list ? strlen(list) : 1) | 1;
+    if (list || bad) all += mix(start, list ? list : "?", list ? strlen(list) : 1) | 1, any = 1;
     drop_list(list);
     uint32_t flags = flags_of(fd);
-    if (flags) all += (start ^ flags) * 1099511628211u | 1;
-    return n && !all ? 1 : all;
+    if (flags) all += (start ^ flags) * 1099511628211u | 1, any = 1;
+    return any && !all ? 1 : all;
 }
 // Takes away what a new file got from its folder, such as an access list. Returns an errno, or 0.
 int32_t bclones_clear_xattrs(int32_t fd) {

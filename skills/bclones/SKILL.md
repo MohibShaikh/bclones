@@ -50,7 +50,7 @@ Delete a folder that is a copy. Use this instead of `rm -rf`:
     bclones delete --json COPY --keep ORIGINAL
     bclones delete --apply --json COPY --keep ORIGINAL
 
-The first only looks. For each copy, `goes` is `all`, or `nothing` if `stays` lists something, with the reason in `why`. Tell the user what that is, and don't add `--partly` unless they want the rest gone. Then `goes` is `part`. Never swap COPY and ORIGINAL to make it work. Ask before `--apply`.
+The first only looks. For each copy, `goes` is `all`, or `nothing` if `stays` lists something, with the reason in `why`. `open in a program` means that something is writing to it, so ask the user to close that first. Tell the user what `stays` has, and don't add `--partly` unless they want the rest gone. Then `goes` is `part`. Never swap COPY and ORIGINAL to make it work. Ask before `--apply`.
 
 COPY can't be a symbolic link. Name the real folder.
 

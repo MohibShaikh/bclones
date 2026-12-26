@@ -1,6 +1,6 @@
 """Tries to make delete and its undo lose, change or misreport something, in folders of its own.
 usage: delete_test.py BCLONES [PART...]. Needs cc and strace."""
-import collections, glob, hashlib, json, os, random, resource, shutil, signal, stat, subprocess as sp, sys, tempfile, time
+import collections, glob, hashlib, json, mmap, os, random, resource, shutil, signal, stat, subprocess as sp, sys, tempfile, time
 from system import MAC, ODD, build, copy as copied, dated, folder, full as no_room, hit, load
 B = os.path.abspath(sys.argv[1]); here = os.path.dirname(os.path.abspath(__file__)); T = folder("bdelete-"); fails = total = count = 0
 build(T, "worst_moment", *["inject"] * MAC)
@@ -296,14 +296,24 @@ def gaps():
     """An edit in place that keeps size and date, right before a file leaves its place. And a program that has it open."""
     open(T + "/edit.py", "w").write("import os, sys\np = sys.argv[1]; s = os.stat(p); f = open(p, 'r+b'); f.write(b'Z' * 5000); f.close(); os.utime(p, ns=(s.st_atime_ns, s.st_mtime_ns))\n"); ds = []
     for old in (True, False):
-        for names in (1, 2):
-            for wait in ("", "& sleep .3"): d = new(); [put(f"{d}/{q}/f", b"A" * 5000) for q in ("keep", "copy")]; [os.link(d + "/copy/f", d + "/copy/g") for _ in range(names - 1)]; ds.append((d, old, names, wait))
+        for names, wait, free in [(n, w, f) for n in (1, 2) for w in ("", "& sleep .3") for f in ({}, dict(NO_LEASE="1"))[:2 - MAC]]:
+            d = new(); [put(f"{d}/{q}/f", b"A" * 5000) for q in ("keep", "copy")]; [os.link(d + "/copy/f", d + "/copy/g") for _ in range(names - 1)]; ds.append((d, old, names, wait, free))
         # Files from just before the search are compared again, others only have to have the same dates.
         if old: time.sleep(3.2)
-    for d, old, names, wait in ds:
-        p = run(d, "delete", "--apply", "--json", d + "/copy", "--keep", d + "/keep", **load(T + "/worst_moment.so", MODE="run", WHEN=str(names), RUN=f"for f in '{d}'/copy/*; do {sys.executable} '{T}/edit.py' \"$f\"; done {wait}")); time.sleep(.5); left = [open(q, "rb").read() for q in glob.glob(d + "/copy/*")]; ok(b"Z" * 5000 in left and p.returncode == 1, f"an edit of a file with {names} names, old {old}, {wait}: {len(left)} left, {p.stdout}"); run(d, "undo"); ok(not glob.glob(d + "/copy/.bclones*"), "an edit leaves temporary files"); drop(d)
+    for d, old, names, wait, free in ds:
+        p = run(d, "delete", "--apply", "--json", d + "/copy", "--keep", d + "/keep", **load(T + "/worst_moment.so", MODE="run", WHEN=str(names), **free, RUN=f"for f in '{d}'/copy/*; do {sys.executable} '{T}/edit.py' \"$f\"; done {wait}")); time.sleep(.5); left = [open(q, "rb").read() for q in glob.glob(d + "/copy/*")]; ok(b"Z" * 5000 in left and p.returncode == 1, f"an edit of a file with {names} names, old {old}, {wait}, {free}: {len(left)} left, {p.stdout}"); run(d, "undo"); ok(not glob.glob(d + "/copy/.bclones*"), "an edit leaves temporary files"); drop(d)
     if not MAC:
         for how in ("r+b", "ab"): d = new(); small(d); before = snap(d); f = open(d + "/copy/s/1", how); p = run(d, "delete", "--apply", "--json", d + "/copy", "--keep", d + "/keep"); ok(snap(d) == before and "open in a program" in p.stdout, f"a file that is open for writing: {p.stdout}"); f.close(); f = open(d + "/copy/s/1", "rb"); ok(js(run(d, "delete", "--apply", "--json", d + "/copy", "--keep", d + "/keep"))["copies"][0]["goes"] == "all", "a file that is open for reading stops it"); f.close(); drop(d)
+    # An audit of 0.5: the last name of an edited file, whichever that is, when somebody deletes the others.
+    for left in "123":
+        for free in ({}, dict(NO_LEASE="1"))[:2 - MAC]:
+            d = new(); [put(f"{d}/{q}", b"A" * 5000, 10**18) for q in ("keep/f", "copy/1")]; [os.link(d + "/copy/1", f"{d}/copy/{i}") for i in "23"]; run(d, "delete", "--apply", d + "/copy", "--keep", d + "/keep", **load(T + "/worst_moment.so", MODE="run", WHEN="2", RUN=f"cd '{d}/copy'; {sys.executable} '{T}/edit.py' {left} & sleep .3; cd '{d}/copy'; for i in 1 2 3; do [ $i = {left} ] || rm -f $i; done; true", **free)); time.sleep(.4); had = glob.glob(d + "/copy/*"); gone = not had
+            ok(gone or b"Z" * 5000 in [open(q, "rb").read() for q in had], f"an edit of the last of three names, {left}, {free}: {had}"); run(d, "undo"); drop(d)
+    if not MAC:
+        # The original is open for writing, or mapped.
+        for mapped in (False, True):
+            d = new(); [put(f"{d}/{q}/f") for q in ("keep", "copy")]; f = open(d + "/keep/f", "r+b"); m = mmap.mmap(f.fileno(), 0) if mapped else None; m and f.close(); p = run(d, "delete", "--apply", "--json", d + "/copy", "--keep", d + "/keep"); ok(os.path.exists(d + "/copy/f") and "open in a program" in p.stdout, f"an original that is being written: {p.stdout}"); m and m.close(); f.close(); drop(d)
+    d = new(); [put(f"{d}/{q}/{i}", b"%d" % i * 9) for q in ("keep", "copy") for i in range(3000)]; p = sp.run([B, "delete", "--apply", "--json", d + "/copy", "--keep", d + "/keep"], env={**os.environ, "HOME": d + "-h", "XDG_STATE_HOME": d + "-s"}, capture_output=True, text=True, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (24, 24))); ok(p.returncode == 0 and not os.path.exists(d + "/copy"), f"24 open files: {p.stdout[:300]}"); drop(d)
 def mac():
     """What only a Mac has: access lists that aren't attributes, flags, and folders that get older with their date."""
     if not MAC: return

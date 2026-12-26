@@ -13,6 +13,9 @@ jobs:
           curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh && sh install.sh --version 0.0.22
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: clang --version; clang -Wall -Wextra -c src/pass_on.c -o /tmp/x.o; ./build.sh
+      - run: |
+          ls -d ~/.cache/* ~/Library/Caches/* .blood* 2>/dev/null; cp -R . /tmp/again; rm -rf ~/.cache/blood ~/Library/Caches/blood; here=$PWD; cd /tmp/again && rm -f bclones && ./build.sh && cmp bclones "$here/bclones" && echo SAME TWICE
+        if: always()
       - run: blood test
         if: always()
       - run: sh tools/mac_probe.sh
