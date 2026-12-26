@@ -1,17 +1,22 @@
 """Checks that bclones and fclones find the same groups. usage: compare.py BCLONES FCLONES [DIR...]"""
 import json, os, random, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
+from system import MAC, folder
 
 os.environ["PATH"] = os.path.dirname(os.path.abspath(sys.argv[2])) + ":" + os.environ["PATH"]
 B, F, real = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), sys.argv[3:]
 
-os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="bccache-", dir="/dev/shm")
+os.environ["XDG_CACHE_HOME"] = folder("bccache-")
 
 def corpus(d):
     r = random.Random(7)
     def put(p, data):
         p = os.path.join(os.fsencode(d), os.fsencode(p)); os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "wb") as f: f.write(data)
+        try: f = open(p, "wb")
+        except OSError as e:
+            if MAC and e.errno == 92: return  # A name that isn't UTF-8.
+            raise
+        with f: f.write(data)
     # One flipped byte around every boundary the program treats specially.
     for n in (1, 63, 64, 65, 4095, 4096, 4097, 8192, 16383, 16384, 16385, 131071, 131072, 131073, 4194303, 4194304, 4194305, 9000000):
         base = r.randbytes(n)
@@ -71,7 +76,7 @@ def case(c):
     else: out += f"\n  {b[2]}\n  {f[2]}"
     return out
 
-d = tempfile.mkdtemp(prefix="bclones-", dir="/dev/shm")
+d = folder("bclones-")
 try:
     corpus(d)
     iso = ["iso/0", "iso/1", "iso/2"]
@@ -121,7 +126,7 @@ try:
     for q in (["-q", "-q", "group", "."], ["--progress=auto", "--progress=false", "group", "."], ["-q", "group", "-q", "--name", "[a-z]", "."]):
         n = subprocess.run([B, *q], cwd=f"{a}/l", capture_output=True).returncode; cases.append(q)
         if n != (0 if "--name" in q else 2): bad.append(f"AUDITED {q}: exit {n}")
-    for args, home in ((["."], 0), (["-I", os.fsdecode(b"d1\xc2\xc2\xa0"), "d2"], 0), (["."], "s")):
+    for args, home in () if MAC else ((["."], 0), (["-I", os.fsdecode(b"d1\xc2\xc2\xa0"), "d2"], 0), (["."], "s")):
         # The dry run has to name the same files: a report that is read wrongly deletes something else.
         q = f"{a}/mangled{len(args)}{home}"; [put(f"mangled{len(args)}{home}/" + p, v) for p, v in ((("b", b"DUPLICATE"), (os.fsdecode(b"x\xc2\xc2\xa0"), b"DUPLICATE"), (os.fsdecode(b"x\xc2"), b"PRECIOUS!")) if len(args) == 1 else ((os.fsdecode(b"d1\xc2\xc2\xa0/f"), b"x"), ("d2/f", b"x")))]; env = dict(os.environ)
         if home: put("hs/ign", b"b\nx*\n"); put("hs/.gitconfig", "name = J.\u00a0Doe\nexclude\u017ffile = ~/ign\n".encode()); env |= {"HOME": f"{a}/hs", "XDG_CONFIG_HOME": f"{a}/hs/none"}

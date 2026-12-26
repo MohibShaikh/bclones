@@ -1,8 +1,9 @@
 """Files made to collide under the first hash of bclones, which wyhash's constants could wipe. usage: hash_test.py BCLONES"""
 import json, os, random, struct, subprocess, sys, tempfile
+from system import RAM
 B = os.path.abspath(sys.argv[1]); r = random.Random(5); bad = n = 0
 K = [0xa0761d6478bd642f, 0xe7037ed1a0b428db, 0x8ebc6af09c88c6e3, 0x589965cc75374cc3, 0x1d8e4e27c47d124f, 0xeb44accab455d165, 0]
-with tempfile.TemporaryDirectory(dir="/dev/shm") as d:
+with tempfile.TemporaryDirectory(dir=RAM) as d:
     for size in (128, 4096, 16384, 20000, 200000, 5000000):
         for k in K:
             for lane in range(8):

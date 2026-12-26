@@ -1,8 +1,9 @@
 """Random single rules in an ignore file, for bclones and fclones. usage: ignore_test.py BCLONES FCLONES [COUNT] [SEED]"""
 import json, os, random, shutil, subprocess as sp, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
+from system import folder
 B, F = map(os.path.abspath, sys.argv[1:3]); count = int(sys.argv[3]) if len(sys.argv) > 3 else 5000; r = random.Random(int(sys.argv[4]) if len(sys.argv) > 4 else None)
-T = tempfile.mkdtemp(prefix="bign-", dir="/dev/shm"); env = {**os.environ, "HOME": T, "XDG_CONFIG_HOME": T}
+T = folder("bign-"); env = {**os.environ, "HOME": T, "XDG_CONFIG_HOME": T}
 paths = ["a", "b", "ab", "a.log", "keep.log", "x y", "A", "#x", "!y", "a[1]", "build/a", "build/b", "build/ab/a", "s/a", "s/b", "s/build/a", "s/ab/b", "s/a.log", ".h/a", "s/x y/a", "a.b.c", "d/s/a", "d/build/b", "s/-d", "ü", "s/é", "a,b", "{a}", "a\\b", "s/^", "a.", "s/b.", "s/README.", "a\nb", "s/c\nd", "l\nn/a", "l\nn/b.log", "l\nn/xb", "°", "s/±", "a,c", "a,", "x}", "d./a", "d./b."]
 atoms = ["a", "b", "ab", "*.log", "a.log", "build", "a*", "?", "[ab]", ".h", "*", "**", "x y", "\\#x", "\\!y", "A", "a.b.c", "a[1]", "s", "-d", "{a,b}", "a**", "**b", "[!a]", "\\a", "a\\", "***", "ü", "??", "[ü]", "[!é]", "[a-c]", "[c-a]", "[]a]", "[-a]", "[a-]", "[^b]", "[a", "{a,{b,s}}", "{a", "}", "{,a}", "{}", "a,b", "{**/a,s}", "{s/**,a}", "\\{a\\}", "*b*", "*.*", "[a-é]", "a.", "*.", "b*.", "*b.", "README.", "*.log}", "{*.log,*.b}}", "a}", "}**", "[é-é]", "[é-é][é-é]", "{a\\,**}", "{a\\{**,b}", "{**,a}", "*b", "l*", "d.", "[ab].log", "*.[l]og"]
 def files(exe, d): return {f[len(d) + 1:] for g in json.loads(sp.run([exe, "group", "-.", "-n", "0", "-f", "json", d], capture_output=True, env=env).stdout)["groups"] for f in g["files"]}
