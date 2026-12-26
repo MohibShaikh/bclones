@@ -39,6 +39,38 @@ try:
     D=new("13"); p=proj(D,a="x",b="x",c=["x1","x2","x3","x4","x5"]); b(D,"save","--apply",D+"/w/a",D+"/w/b"); b(D,"save","--apply",D+"/w"); b(D,"undo","--forget"); u=b(D,"undo","--json"); res("13 save, save, forget, undo",u.returncode==0 and J(u).get("complete") is True and not same(p["a"][0],p["b"][0]),u.stdout)
     D=new("14"); [put(f"{D}/w/{q}/node_modules/{i}/{k}",b"%d"%(i*9+k)*30) for q in "ab" for i in range(200) for k in range(5)]; r=[J(b(D,"save","--json","-t","32",D+"/w",pre=("sh","-c",f'ulimit -n {n}; exec "$@"',"sh"))) for n in (16,20,1024)]; res("14 few open files",r[0].get("files")==r[1].get("files")==r[2]["files"]==1000 and r[0]["unread"]==0,[x.get("files") for x in r])
     D=new("18"); proj(D,a="f",b="f"); b(D,"save","--apply",D+"/w"); r=sp.run([B,"undo","--forget","--json"],stdout=full(),env={**os.environ,"XDG_STATE_HOME":D+"/state"},stderr=-3).returncode; res("18 forget with a lost answer",r==1,r)
+    # Somebody works on, long after a run was killed right after its first change of places.
+    DIE=load(WM,KILL="1",MODE="none"); later=(["undo","--json"],["undo","--forget"],["save","--apply",None])
+    def go(D,a): return b(D,*[D+"/w" if q is None else q for q in a])
+    for base in dict.fromkeys((R,E)):
+        for act in ("save","undo"):
+            for how in ("edit","chmod","replace","edit the other","delete","delete the other project"):
+                for i,a in enumerate(later):
+                    D=new(f"L{act}{how}{i}".replace(" ","-"),base); p=proj(D,a="x",b="x"); x,y=p["a"][0],p["b"][0]; act=="undo" and b(D,"save","--apply","-t1",D+"/w"); b(D,act,*(["--apply","-t1",D+"/w"] if act=="save" else []),**DIE); __import__("time").sleep(.03); t=y if rd(y)==rd(x) else x
+                    if how.startswith("delete the"): open(y,"ab").write(b"MINE"); shutil.rmtree(D+"/w/a")
+                    elif how=="edit": open(y,"ab").write(b"MINE")
+                    elif how=="edit the other": open(x,"ab").write(b"MINE")
+                    elif how=="chmod": os.chmod(y,0o751)
+                    elif how=="delete": os.unlink(y)
+                    else: os.unlink(y); put(y,b"MINE",T+5)
+                    was=(rd(y),os.stat(y).st_mode) if os.path.exists(y) else None; other=rd(x) if os.path.exists(x) else None; u=go(D,a); now=(rd(y),os.stat(y).st_mode) if os.path.exists(y) else None
+                    res(f"{act} killed, then {how}, then {a[0]} {a[1]}, {base}",now==was and (other is None or rd(x)==other) and (not temps(D) or (act=="undo" and how.startswith("delete the") and "may be yours" in u.stderr)),(was and was[0][-8:],now and now[0][-8:],temps(D),u.stdout,u.stderr))
+    # An unfinished copy.
+    for then in ("delete","replace","nothing"):
+        D=new("half"+then); p=proj(D,a="x",b="x",c="x"); y=p["b"][0]; [put(q[0],b"A"*3000000) for q in p.values()]; b(D,"save","--apply",D+"/w/a",D+"/w/b"); b(D,"save","--apply",D+"/w"); b(D,"undo",**KILL("write",4)); had=temps(D)
+        if then=="delete": [os.unlink(q[0]) for q in p.values() if q is not p["a"]]
+        if then=="replace": [(os.unlink(q[0]),put(q[0],b"NEW")) for q in p.values() if q is not p["a"]]
+        u=[J(b(D,"undo","--json")) for _ in "12"]; ok_=(not os.path.exists(y)) if then=="delete" else rd(y)==(b"NEW" if then=="replace" else b"A"*3000000); res(f"an unfinished copy, then {then}",bool(had) and ok_ and not temps(D) and u[1].get("complete") is True,(had,u))
+    D=new("moved"); p=proj(D,a="x",b="x",c="x"); b(D,"save","--apply",D+"/w/a",D+"/w/b"); b(D,"save","--apply",D+"/w"); b(D,"undo","--forget"); os.rename(D+"/w/b",D+"/w/b2"); u=b(D,"undo","--json"); res("forget, then a project moves",J(u).get("complete") is False and J(u)["moved"]>0,u.stdout)
+    D=new("replaced"); p=proj(D,a="x",b="x",c="x"); b(D,"save","--apply",D+"/w/a",D+"/w/b"); y=p["b"][0]; os.unlink(y); put(y); b(D,"save","--apply",D+"/w"); b(D,"undo","--forget"); u=b(D,"undo","--json"); res("a replaced file, save and forget",u.returncode==0 and not same(p["a"][0],y),u.stdout)
+    # What comes out of a change of places that is taken back is looked at.
+    D=new("newest"); p=proj(D,a="x",b="x"); y=p["b"][0]; w=lambda s: f"printf {s} > '{y}.n'; mv '{y}.n' '{y}'"; b(D,"save","--apply","-t1",D+"/w",KILL="1",RUN=w("N1"),**W); b(D,"undo",RUN=w("NEWEST"),**W); res("a newer file while an older one goes back",any(rd(f"{D}/w/b/{K}/{n}")==b"NEWEST" for n in os.listdir(f"{D}/w/b/{K}")),[rd(f"{D}/w/b/{K}/{n}")[:9] for n in os.listdir(f"{D}/w/b/{K}")])
+    if not MAC:
+        D=new("link"); p=proj(D,a=["x","x1","x2"],b=["f","g"]); x=p["a"][0]; b(D,"save","--apply","-t1",D+"/w",**load(WM,LINK="2",RUN=" ".join(f"printf OTHER > '{q}.n'; mv '{q}.n' '{q}';" for q in p["a"]))); res("the kept file is replaced between two links",[rd(q) for q in p["b"]]==[b"A"*4096]*2,[rd(q)[:9] for q in p["b"]])
+        D=new("link2"); p=proj(D,a=["x","x1","x2"],b=["f","g"]); f,g=p["b"]; b(D,"save","--apply","-t1",D+"/w"); u=b(D,"undo","--json",**load(WM,LINK="1",RUN=f"for q in '{f}' '{g}'; do [ -e \"$q\" ] && printf OTHER > '{D}/n' && mv '{D}/n' \"$q\" && break; done")); res("a name is replaced before undo links to it",sorted(rd(q)[:5] for q in (f,g)) in ([b"AAAAA",b"OTHER"],[b"AAAAA",b"AAAAA"]),([rd(q)[:9] for q in (f,g)],u.stdout))
+        D=new("link3"); [put(f"{D}/w/{q}") for q in ("keep/f","copy/f1")]; os.link(D+"/w/copy/f1",D+"/w/copy/f2"); b(D,"delete","--apply",D+"/w/copy","--keep",D+"/w/keep"); c=D+"/w/copy"; u=b(D,"undo","--json",**load(WM,LINK="1",RUN=f"q=$(ls {c} | head -1); printf OTHER > '{D}/n' && mv '{D}/n' {c}/$q")); res("a name is replaced before the undo of a delete links to it",sorted(rd(f"{c}/{n}")[:5] for n in os.listdir(c))==[b"AAAAA",b"OTHER"],([rd(f"{c}/{n}")[:9] for n in os.listdir(c)],u.stdout))
+        for names in ("x",["x","y"]):
+            D=new("open%d"%len(names)); p=proj(D,a=["x","z","w"],b=names); y=p["b"][-1]; b(D,"save","--apply",D+"/w"); h=open(y,"ab"); u=b(D,"undo","--json"); h.write(b"LOG"); h.close(); res(f"undo of a file that is open for writing, {names}",rd(y).endswith(b"LOG") and J(u).get("complete") is False,u.stdout); u=b(D,"undo","--json"); res("undo after it was closed",J(u).get("complete") is True and rd(y).endswith(b"LOG") and not same(y,p["a"][0]) and not temps(D),u.stdout)
     print(f"{total - fails} of {total} checks passed")
 finally: shutil.rmtree(R); shutil.rmtree(E, ignore_errors=True)
 sys.exit(bool(fails))

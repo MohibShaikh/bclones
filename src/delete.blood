@@ -1360,20 +1360,26 @@ priv fn bring_back(b: [u8], l: Gone, x: Lost, tell: bool, mut t: Back, mut moves
         let temp: std.bytes.Bytes = temp_beside(path, "u", l.tag, x.id, k)
         let made: bool = false
         let code: i32 = 0i32
+        // What a link leads to is looked at again under its temporary name: it could be another file by now.
+        let checked: bool = false
         if have is .Some(h) {
             let _ = remove(temp.view_of())
             code = Sys.join(zeroed_path(l.name(b, x.first + h)).view_of(), zeroed_path(temp.view_of()).view_of())
             made = code == 0i32
+            checked = true
         } else if aside is .Some(p) {
             let _ = remove(temp.view_of())
             code = Sys.join(zeroed_path(p.view_of()).view_of(), zeroed_path(temp.view_of()).view_of())
             made = code == 0i32
+            checked = true
         } else {
             for s in 0..x.sources {
                 if made || (x.flags & SAME_FILE) == 0u8 { break }
                 let from: [u8] = l.name(b, x.from + s)
                 if !has_content(from, x, mut m) || l.kin.time(x.ino, m.stx.ino) is .None || !dressed(x, m) || !has_attrs(from, x) { continue }
+                let _ = remove(temp.view_of())
                 made = Sys.join(zeroed_path(from).view_of(), zeroed_path(temp.view_of()).view_of()) == 0i32
+                if made && !(has_content(temp.view_of(), x, mut m) && dressed(x, m) && has_attrs(temp.view_of(), x)) { let _ = remove(temp.view_of()); made = false }
             }
             code = try {
                 for s in 0..x.sources { if !made { made = make_again(l.name(b, x.from + s), temp.view_of(), x, mut m)? } }
@@ -1381,6 +1387,14 @@ priv fn bring_back(b: [u8], l: Gone, x: Lost, tell: bool, mut t: Back, mut moves
                 if !made && x.size == 0u64 && x.attrs == 0u64 { made = make_again(b"", temp.view_of(), x, mut m)? }
                 0i32
             } catch { std.os.Errno { code } => code }
+        }
+        if checked && made && !(has_content(temp.view_of(), x, mut m) && dressed(x, m)) {
+            // Somebody replaced it just now. So this name gets a file of its own, or another one to link to.
+            let _ = remove(temp.view_of())
+            have = .None
+            aside = .None
+            made = false
+            code = try { for s in 0..x.sources { if !made { made = make_again(l.name(b, x.from + s), temp.view_of(), x, mut m)? } }; 0i32 } catch { std.os.Errno { code } => code }
         }
         if code != 0i32 { t.fault(path, code); continue }
         if !made {

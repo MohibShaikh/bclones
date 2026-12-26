@@ -65,7 +65,7 @@ You say what goes and what stays. `old-backup` only goes if everything in it is 
 
 There is no trash folder that keeps using the space. The undo log knows where each file still exists, and `undo` makes it again from there, with its name, date, permissions and hard links. For that, the files that you kept have to be unchanged. bclones checks this, and never brings back a file with other content. If something can't come back, it says so and keeps the log.
 
-Before a file goes, bclones compares every byte with the one that stays, waits until that one is on the disk, and writes the undo log. On Linux, no program can start to write to the file while it goes, and a file that is open for writing stays. On a Mac, bclones reads the file once more after it moved it aside.
+Before a file goes, bclones compares every byte with the one that stays, waits until that one is on the disk, and writes the undo log. On Linux, a file that a program has open for writing stays, and no program can start to write to one while it goes, if you own the file and its file system can do that. Elsewhere, such as on a Mac, bclones reads the file once more after it moved it aside.
 
 ## Duplicates of any kind
 

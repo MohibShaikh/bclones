@@ -42,6 +42,10 @@ static int my_sync(const char *p, int f) { before_flush(); return sync_volume_np
 __attribute__((used, section("__DATA,__interpose"))) static const struct { const void *to, *from; } hooks[] = {{(const void *)my_rename, (const void *)renameatx_np}, {(const void *)my_sync, (const void *)sync_volume_np}};
 #else
 int syncfs(int fd) { static int (*real)(int); if (!real) real = dlsym(RTLD_NEXT, "syncfs"); before_flush(); return real(fd); }
+// LINK=N runs $RUN before the Nth link.
+static void before_link(void) { static int n; const char *l = getenv("LINK"); if (l && ++n == atoi(l)) run(getenv("RUN")); }
+int link(const char *x, const char *y) { static int (*real)(const char *, const char *); if (!real) real = dlsym(RTLD_NEXT, "link"); before_link(); return real(x, y); }
+int linkat(int a, const char *x, int b, const char *y, int f) { static int (*real)(int, const char *, int, const char *, int); if (!real) real = dlsym(RTLD_NEXT, "linkat"); before_link(); return real(a, x, b, y, f); }
 int renameat2(int a, const char *x, int b, const char *y, unsigned f) {
     static int (*real)(int, const char *, int, const char *, unsigned);
     if (!real) real = dlsym(RTLD_NEXT, "renameat2");
