@@ -163,7 +163,7 @@ priv fn from_stat(s: std.sys.CStat, mut stx: std.os.StatxBuf) {
     let c: std.os.Timespec = std.sys.stat_ctime(s)
     stx.ctime_sec = c.sec
     stx.ctime_nsec = c.nsec.to_u32()
-    let b: std.os.Timespec = std.sys.stat_birth(s) ?? c
+    let b: std.os.Timespec = std.sys.stat_birth(s) ?? std.os.Timespec { sec: 0i64, nsec: 0i64 }
     stx.btime_sec = b.sec
     stx.btime_nsec = b.nsec.to_u32()
 }
@@ -667,6 +667,9 @@ priv fn scan_worker(cfg: ScanCfg, want: Wanted, worker: u32, ch: std.sync.Channe
     }
     out
 }
+
+/// As many of `threads` as can work with `open` files: each has up to four.
+pub fn fit(threads: u64, open: u64) -> u64 { std.num.clamp((std.num.max(open, 12u64) - 8u64) / 4u64, 1u64, threads) }
 
 pub fn scan(cfg: ScanCfg, want: Wanted, move roots: Vec<Job>, threads: u64) -> Vec<ScanOut>
     needs { std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, Sys }

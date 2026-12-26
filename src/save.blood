@@ -52,6 +52,8 @@ pub shareable extern service Sys {
     fn let_go(fd: i32) = "bclones_let_go";
     fn real_path(path: [u8], mut to: [u8]) -> i64 = "bclones_real_path";
     fn is_clone(dir: i32, name: [u8]) -> i32 = "bclones_is_clone";
+    fn set_size(fd: i32, size: u64) -> i32 = "bclones_set_size";
+    fn pause() = "bclones_pause";
     fn catch_stop() = "bclones_catch_stop";
     fn stopping() -> i32 = "bclones_stopping";
 }
@@ -89,7 +91,7 @@ priv fn plan(outs: [ScanOut], files: [FileRec], f: Found) -> Plan {
             let keep: u64 = a
             for b in (a + 1u64)..end {
                 let fb: FileRec = files[f.nodes[b].first]
-                if !taken[b - g.first] && alike(fa, fb) && fb.nlink.to_u64() == f.nodes[b].count && fb.nlink > files[f.nodes[keep].first].nlink && fb.nlink < MOST_LINKS { keep = b }
+                if !taken[b - g.first] && alike(fa, fb) && fb.nlink.to_u64() == f.nodes[b].count && better(fb, files[f.nodes[keep].first]) && fb.nlink < MOST_LINKS { keep = b }
             }
             let links: u64 = files[f.nodes[keep].first].nlink.to_u64()
             for b in a..end {
@@ -125,7 +127,7 @@ priv fn plan(outs: [ScanOut], files: [FileRec], f: Found) -> Plan {
         for i in g.first..end {
             let r: FileRec = files[f.nodes[i].first]
             if r.nlink.to_u64() > f.nodes[i].count { continue }
-            if inside == 0u64 { first = r.blocks * 512u64 }
+            if inside == 0u64 || r.blocks * 512u64 < first { first = r.blocks * 512u64 }
             inside += 1u64
             all += r.blocks * 512u64
         }
@@ -138,6 +140,10 @@ priv fn plan(outs: [ScanOut], files: [FileRec], f: Found) -> Plan {
     p.sum.projects.sort_by(|a: Project, b: Project| -> Ordering { u64_cmp(b.bytes, a.bytes) })
     p
 }
+
+/// Whether file `a` should stay rather than `b`: the one with more names. On a Mac first of all a clone,
+/// because it takes no space of its own.
+priv fn better(a: FileRec, b: FileRec) -> bool { if !std.os.linux() && (a.blocks == 0u64) != (b.blocks == 0u64) { a.blocks == 0u64 } else { a.nlink > b.nlink } }
 
 /// ext4 allows 65,000 names for a file.
 priv const MOST_LINKS: u32 = 60_000u32
@@ -177,13 +183,16 @@ priv struct Entry {
     keep_ino: u64, keep_was: u64, keep_mtime: i64, keep_links: u64, keep: Span,
     /// The names of the file that went.
     first: u64, count: u64,
-    /// The inode of the copy that an undo made, or 0.
-    copy: u64,
 }
 
 /// `own`: the same as `kin` for the files that went, by the inode they had. `anew`: inodes of files that
-/// a later undo made. They can be the same numbers as before.
-priv struct Log { tag: u64, entries: Vec<Entry>, names: Vec<Span>, kin: Kin, own: Kin, anew: Set<u64>, damaged: u64, ended: bool, dirty: bool }
+/// an undo made. They can be the same numbers as before.
+priv struct Log { began: i64 = 0i64, merged: Set<u64> = Set.new(), tag: u64, entries: Vec<Entry>, names: Vec<Span>, kin: Kin, own: Kin, anew: Set<u64>, damaged: u64, ended: bool, dirty: bool }
+
+/// The wall clock when the run began.
+priv const BEGAN: u8 = 17u8
+/// A later save was forgotten: inodes that have more names since, which this log can't know.
+priv const MERGED: u8 = 18u8
 
 /// The inodes that a file or folder had one after the other, because undos made it anew, each with a
 /// time. `first` is the one that the log began with. An inode can be of several, on different disks.
@@ -255,7 +264,7 @@ priv fn read_log(b: [u8]) -> Log {
                 l.entries.push(Entry {
                     id: std.bytes.load_u64_le(b, o + 1u64), mtime: std.bytes.load_u64_le(b, o + 9u64).to_i64(), keep_ino: ino, keep_was: ino,
                     keep_mtime: std.bytes.load_u64_le(b, o + 25u64).to_i64(), size: std.bytes.load_u64_le(b, o + 33u64), ino: std.bytes.load_u64_le(b, o + 41u64),
-                    mode: std.bytes.load_u32_le(b, o + 49u64), keep_links: std.bytes.load_u32_le(b, o + 53u64).to_u64(), keep: Span { off: o + 65u64, len }, first: l.names.len(), count, copy: 0u64,
+                    mode: std.bytes.load_u32_le(b, o + 49u64), keep_links: std.bytes.load_u32_le(b, o + 53u64).to_u64(), keep: Span { off: o + 65u64, len }, first: l.names.len(), count,
                 })
                 l.kin.add(ino, ino, std.bytes.load_u64_le(b, o + 25u64).to_i64())
                 let was: u64 = std.bytes.load_u64_le(b, o + 41u64)
@@ -271,7 +280,7 @@ priv fn read_log(b: [u8]) -> Log {
                 let to: Map<u64, u64> = Map.new()
                 let q: u64 = o + 1u64
                 while q + 16u64 <= o + n { to.insert(std.bytes.load_u64_le(b, q), std.bytes.load_u64_le(b, q + 8u64)); q += 16u64 }
-                for i in 0..l.entries.len() { if to.lookup(l.entries[i].id) is .Some(ino) { l.entries[i].copy = ino } }
+                for i in 0..l.entries.len() { if to.lookup(l.entries[i].id) is .Some(ino) { l.own.add(l.entries[i].ino, ino, l.entries[i].mtime); let _ = l.anew.insert(ino) } }
             }
             if b[o] == END && n == 9u64 { l.ended = std.bytes.load_u64_le(b, o + 1u64) == l.entries.len(); l.dirty = false }
             if b[o] == TIDY { l.dirty = false }
@@ -280,6 +289,8 @@ priv fn read_log(b: [u8]) -> Log {
                 let tag: u64 = std.bytes.load_u64_le(b, o + 1u64)
                 if tag != l.tag { l.tag = tag; l.damaged += 1u64 }
             }
+            if b[o] == BEGAN && n == 9u64 { l.began = std.bytes.load_u64_le(b, o + 1u64).to_i64() }
+            if b[o] == MERGED { let q: u64 = o + 1u64; while q + 8u64 <= o + n { let _ = l.merged.insert(std.bytes.load_u64_le(b, q)); q += 8u64 } }
             if b[o] == MOVE { l.kin.follow(b, o, o + n); l.own.follow(b, o, o + n)
                 let q: u64 = o + 1u64
                 while q + 24u64 <= o + n { let _ = l.anew.insert(std.bytes.load_u64_le(b, q + 8u64)); q += 24u64 }
@@ -336,8 +347,9 @@ priv fn full_read(fd: std.os.Fd, mut buf: std.bytes.Bytes, at: u64, want: u64) -
     true
 }
 
+/// `seen`: the time of the last change of `keep`, from before it was read.
 /// Reads both files to the end. `None` means that they are equal and still as the scan saw them.
-priv fn compare(keep: [u8], kf: FileRec, dup: [u8], df: FileRec, mut m: Buffers) -> Option<Skip> needs { std.os.Libc, Sys } fails { std.os.Errno } {
+priv fn compare(keep: [u8], kf: FileRec, dup: [u8], df: FileRec, mut seen: i64, mut m: Buffers) -> Option<Skip> needs { std.os.Libc, Sys } fails { std.os.Errno } {
     let a: std.os.Fd = open_read(keep)?
     defer std.os.close_quiet(move a)
     let b: std.os.Fd = open_read(dup)?
@@ -345,6 +357,7 @@ priv fn compare(keep: [u8], kf: FileRec, dup: [u8], df: FileRec, mut m: Buffers)
     // Earlier links to the kept file changed its ctime, but nothing else about it.
     lstat(keep, mut m.stx)?
     if m.stx.ino != kf.ino || stx_dev(m.stx) != kf.dev || m.stx.size != kf.size || stx_mtime(m.stx) != kf.mtime || !same_owner(m.stx, kf) { return .Some(.Changed) }
+    seen = stx_ctime(m.stx)
     lstat(dup, mut m.stx)?
     if !same_file(m.stx, df) { return .Some(.Changed) }
     if Sys.differ(a.borrow().raw_fd(), b.borrow().raw_fd()) != 0i32 { return .Some(.Attributes) }
@@ -393,11 +406,33 @@ priv fn same_bytes(x: [u8], y: [u8], size: u64, mut m: Buffers) -> bool needs { 
 /// How to be sure that nobody edited two files since they were compared, in a way that leaves size and
 /// date as they were. `a` and `b`: nobody could, for as long as these descriptors are held, and a program
 /// that wants to is waiting. They are -1 if the system has no such thing. `bytes`: compare them again,
-/// because they could have been edited before that.
+/// because they could have been edited before that. `x` and `y`: compare the attributes of these two.
 @derive(Copy)
-priv struct Sure { a: i32 = -1i32, b: i32 = -1i32, bytes: bool = true }
+priv struct Sure { a: i32 = -1i32, b: i32 = -1i32, bytes: bool = true, x: i32 = -1i32, y: i32 = -1i32 }
 
 priv fn still_held(s: Sure) -> bool needs { Sys } { (s.a < 0i32 || Sys.holds(s.a) != 0i32) && (s.b < 0i32 || Sys.holds(s.b) != 0i32) }
+
+/// A file that stays open for as long as names of it change places, so that the system keeps others from
+/// writing to it: `held`. `since`: the time of its last change when that began. `sure`: its bytes were
+/// compared since then. `busy`: somebody has it open for writing.
+@derive(Copy)
+priv struct Grip { ino: u64 = 0u64, dev: u64 = 0u64, fd: i32 = -1i32, held: bool = false, busy: bool = false, since: i64 = 0i64, sure: bool = false }
+
+priv fn Grip.drop(mut g: Grip) needs { std.os.Libc } {
+    if g.fd >= 0i32 { std.os.close_quiet(move std.os.from_raw(g.fd)) }
+    g = Grip {}
+}
+
+/// Takes hold of file `ino` at `path`, unless `g` has it already.
+priv fn Grip.take(mut g: Grip, path: [u8], ino: u64, dev: u64, mut m: Buffers) needs { std.os.Libc, Sys } fails { std.os.Errno } {
+    if g.fd >= 0i32 && g.ino == ino && g.dev == dev && (!g.held || Sys.holds(g.fd) != 0i32) { return }
+    g.drop()
+    let fd: i32 = std.os.into_raw(move open_read(path)?)
+    let h: i32 = Sys.hold(fd, ino)
+    g = Grip { ino, dev, fd, held: h == 0i32, busy: h == 1i32 }
+    let same: bool = try { lstat(path, mut m.stx)?; m.stx.ino == ino && stx_dev(m.stx) == dev } catch { std.os.Errno { .. } => false }
+    if same { g.since = stx_ctime(m.stx) } else { g.held = false }
+}
 
 /// Why a file couldn't be opened that was there before. Something else in its place is no error.
 priv fn not_there(code: i32) -> Skip { if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP { .Changed } else { .Error { code } } }
@@ -406,7 +441,7 @@ priv fn not_there(code: i32) -> Skip { if code == std.os.ENOENT || code == std.o
 /// the file described by `ino`, `mtime` and `size`, if what is there now still has the time and size
 /// of `kept`, and if both are `sure` to be equal. Otherwise everything goes back to its place, and the
 /// answer is false.
-priv fn swap_in(fresh: [u8], path: [u8], ino: u64, mtime: i64, size: u64, kept: Option<FileRec>, sure: Option<Sure>, mut m: Buffers) -> bool needs { std.os.Libc, Sys } fails { std.os.Errno } {
+priv fn swap_in(fresh: [u8], path: [u8], ino: u64, mtime: i64, size: u64, kept: Option<FileRec>, sure: Sure, mut m: Buffers) -> bool needs { std.os.Libc, Sys } fails { std.os.Errno } {
     let f: [u8] = fresh[0u64..(fresh.len - 1u64)]
     lstat(f, mut m.stx)?
     let placed: u64 = m.stx.ino
@@ -417,12 +452,12 @@ priv fn swap_in(fresh: [u8], path: [u8], ino: u64, mtime: i64, size: u64, kept: 
         // The kept file was edited in place since the comparison: don't spread the edit.
         good = try { lstat(path[0u64..(path.len - 1u64)], mut m.stx)?; m.stx.ino != k.ino || (stx_mtime(m.stx) == k.mtime && m.stx.size == k.size && same_owner(m.stx, k)) } catch { _ => true }
     }
-    if sure is .Some(s) && good {
-        // First, because a program may be waiting.
-        good = still_held(s)
-        if good && s.bytes { good = (try { same_bytes(f, path[0u64..(path.len - 1u64)], size, mut m)? } catch { std.os.Errno { .. } => false }) && still_held(s) }
-    }
+    if good { good = (sure.x < 0i32 || sure.y < 0i32 || Sys.differ(sure.x, sure.y) == 0i32) && still_held(sure) }
+    if good && sure.bytes { good = (try { same_bytes(f, path[0u64..(path.len - 1u64)], size, mut m)? } catch { std.os.Errno { .. } => false }) && still_held(sure) }
+    // Both had the same owner and permissions.
+    let (now_mode, now_uid, now_gid) = try { lstat(path[0u64..(path.len - 1u64)], mut m.stx)?; if m.stx.ino == placed { (m.stx.mode, m.stx.uid, m.stx.gid) } else { (0u16, 0u32, 0u32) } } catch { std.os.Errno { .. } => (0u16, 0u32, 0u32) }
     lstat(f, mut m.stx)?
+    if now_mode != 0u16 && (m.stx.mode != now_mode || m.stx.uid != now_uid || m.stx.gid != now_gid) { good = false }
     if good && m.stx.ino == ino && stx_mtime(m.stx) == mtime && m.stx.size == size { std.os.unlink_bytes(f)?; return true }
     // Puts it back. If something newer arrived in the meantime, that comes out, and goes back in
     // its turn. What we placed last is the only thing that may be dropped.
@@ -454,31 +489,27 @@ priv fn zeroed_path(p: [u8]) -> std.bytes.Bytes {
 /// Puts links to `keep` in the places of all `count` names of a file, starting with record `first`.
 /// All links are made before the first swap, so a folder that can't be written stops it in time.
 /// Counts the names that were changed in `done`, and in `unsure` those that may have been.
-/// `seen`: the time of the last change of `keep` when the two were compared, or nothing if that was too
-/// close to the last edit to tell one from the other.
-priv fn relink(outs: [ScanOut], files: [FileRec], keep: [u8], kf: FileRec, seen: Option<i64>, first: u64, count: u64, tag: u64, id: u64, mut done: u64, mut unsure: u64, mut m: Buffers) -> Option<Skip> needs { std.os.Libc, Sys } {
+/// `g`: the hold on `keep`. `seen`: the time of its last change when the two were compared. `began`: when
+/// the search did.
+priv fn relink(outs: [ScanOut], files: [FileRec], keep: [u8], kf: FileRec, mut g: Grip, seen: i64, began: i64, first: u64, count: u64, tag: u64, id: u64, mut done: u64, mut unsure: u64, mut m: Buffers) -> Option<Skip> needs { std.os.Libc, Sys } {
     let path: std.bytes.Bytes = std.bytes.Bytes.new()
     let temps: Vec<std.bytes.Bytes> = []
     path_into(outs, files[first], mut path)
-    let a: std.os.Fd = try { open_read(keep)? } catch { std.os.Errno { code } => return .Some(not_there(code)) }
-    defer std.os.close_quiet(move a)
     let b: std.os.Fd = try { open_read(path.view_of())? } catch { std.os.Errno { code } => return .Some(not_there(code)) }
     defer std.os.close_quiet(move b)
-    let ra: i32 = a.borrow().raw_fd()
     let rb: i32 = b.borrow().raw_fd()
-    let ha: i32 = Sys.hold(ra, kf.ino)
     let hb: i32 = Sys.hold(rb, files[first].ino)
     // Somebody is about to edit it.
-    if ha == 1i32 || hb == 1i32 { return .Some(.Changed) }
-    // The links below change that time, too.
-    let same: bool = try { lstat(keep, mut m.stx)?; seen is .Some(t) && stx_ctime(m.stx) == t } catch { std.os.Errno { .. } => false }
-    let sure: Sure = Sure { a: if ha == 0i32 { ra } else { -1i32 }, b: if hb == 0i32 { rb } else { -1i32 }, bytes: !same || ha != 0i32 || hb != 0i32 }
-    // Now, and not only after the change of places: if that was the last thing before a power cut, the
-    // log would say that they are equal.
-    if sure.bytes {
+    if hb == 1i32 { return .Some(.Changed) }
+    let both: bool = g.held && hb == 0i32
+    // Nobody edited one of them between the comparison and now, or the time of its last change would tell.
+    let known: bool = (g.sure || (seen == g.since && !hot(seen, began))) && !hot(files[first].ctime, began)
+    if both && !known {
         let equal: bool = try { same_bytes(keep, path.view_of(), files[first].size, mut m)? } catch { std.os.Errno { code } => return .Some(not_there(code)) }
         if !equal { return .Some(.Changed) }
+        g.sure = true
     }
+    let sure: Sure = Sure { a: if g.held { g.fd } else { -1i32 }, b: if hb == 0i32 { rb } else { -1i32 }, bytes: !both, x: g.fd, y: rb }
     let why: Option<Skip> = try {
         for q in first..(first + count) {
             path_into(outs, files[q], mut path)
@@ -505,7 +536,7 @@ priv fn relink(outs: [ScanOut], files: [FileRec], keep: [u8], kf: FileRec, seen:
         let df: FileRec = files[q]
         // Somebody wants to edit one of them, and waits for us.
         if !still_held(sure) { changed = true; std.os.unlink_bytes_quiet(temps[q - first].view_of()); continue }
-        try { if swap_in(zt.view_of(), zp.view_of(), df.ino, df.mtime, df.size, .Some(kf), .Some(sure), mut m)? { done += 1u64 } else { changed = true } } catch { std.os.Errno { code } => { failed = code; unsure += 1u64 } }
+        try { if swap_in(zt.view_of(), zp.view_of(), df.ino, df.mtime, df.size, .Some(kf), sure, mut m)? { done += 1u64 } else { changed = true } } catch { std.os.Errno { code } => { failed = code; unsure += 1u64 } }
     }
     if failed != 0i32 { .Some(.Error { code: failed }) } else if changed { .Some(.Changed) } else { .None }
 }
@@ -522,15 +553,9 @@ priv fn Done.skip(mut d: Done, s: Skip, path: [u8]) {
     }
 }
 
-/// The time of the last change of `keep`, which was just compared. Nothing, if it or that of `dup` is so
-/// close to the start of the search that a later edit could have the same one. FAT counts in steps of
-/// two seconds.
-priv fn ctime_of(keep: [u8], kf: FileRec, dup: FileRec, began: i64, mut m: Buffers) -> Option<i64> needs { std.os.Libc } {
-    if hot(kf.ctime, began) || hot(dup.ctime, began) { return .None }
-    // A link of ours, made since the search, gives it another time.
-    try { lstat(keep, mut m.stx)?; if stx_ctime(m.stx) == kf.ctime { .Some(kf.ctime) } else { .None } } catch { std.os.Errno { .. } => .None }
-}
-priv fn hot(time: i64, began: i64) -> bool { time > began - 3_000_000_000i64 }
+/// Whether a file was changed so shortly before `began` that a later edit could have the same time. The
+/// clock of a file system ticks every 10 milliseconds or faster, or every one or two seconds on some.
+priv fn hot(time: i64, began: i64) -> bool { time > began - (if time % 1_000_000_000i64 == 0i64 { 3_000_000_000i64 } else { 20_000_000i64 }) }
 
 /// `log_error` ends up as the errno that stopped the log, or 0.
 priv fn apply(l: Looked, acts: [Act], log_raw: i32, tag: u64, show: bool, mut log_error: i32) -> Vec<Done> needs { std.os.Libc, std.tasks.Tasks, Sys } {
@@ -558,7 +583,8 @@ priv fn apply(l: Looked, acts: [Act], log_raw: i32, tag: u64, show: bool, mut lo
             }
             let end: u64 = std.num.min(at + step, acts.len)
             let good: Vec<u64> = []
-            let when: Vec<Option<i64>> = []
+            let when: Vec<i64> = []
+            let g: Grip = Grip {}
             log.clear()
             for i in at..end {
                 if Sys.stopping() != 0i32 { break }
@@ -567,10 +593,11 @@ priv fn apply(l: Looked, acts: [Act], log_raw: i32, tag: u64, show: bool, mut lo
                 let df: FileRec = files[dn.first]
                 path_into(outs, kf, mut keep)
                 path_into(outs, df, mut path)
-                let why: Option<Skip> = try { compare(keep.view_of(), kf, path.view_of(), df, mut m)? } catch { std.os.Errno { code } => .Some(.Error { code }) }
+                let seen: i64 = 0i64
+                let why: Option<Skip> = try { compare(keep.view_of(), kf, path.view_of(), df, mut seen, mut m)? } catch { std.os.Errno { code } => .Some(.Error { code }) }
                 if why is .Some(s) { d.skip(s, path.view_of()); continue }
                 good.push(i)
-                when.push(ctime_of(keep.view_of(), kf, df, l.began, mut m))
+                when.push(seen)
                 body.clear()
                 body.push_byte(ACT)
                 body.push_u64_le(i); body.push_u64_le(df.mtime.to_u64()); body.push_u64_le(kf.ino); body.push_u64_le(kf.mtime.to_u64()); body.push_u64_le(df.size); body.push_u64_le(df.ino)
@@ -593,10 +620,13 @@ priv fn apply(l: Looked, acts: [Act], log_raw: i32, tag: u64, show: bool, mut lo
                 path_into(outs, kf, mut keep)
                 path_into(outs, files[dn.first], mut path)
                 let names: u64 = 0u64
-                let why: Option<Skip> = relink(outs, files, keep.view_of(), kf, when[gi], dn.first, dn.count, tag, good[gi], mut names, mut d.unsure, mut m)
+                let gone: Option<Skip> = try { g.take(keep.view_of(), kf.ino, kf.dev, mut m)?; if g.busy { .Some(.Changed) } else { .None } } catch { std.os.Errno { code } => .Some(not_there(code)) }
+                if gone is .Some(s) { d.skip(s, path.view_of()); continue }
+                let why: Option<Skip> = relink(outs, files, keep.view_of(), kf, mut g, when[gi], l.began, dn.first, dn.count, tag, good[gi], mut names, mut d.unsure, mut m)
                 d.files += names
                 if why is .Some(s) { d.skip(s, path.view_of()) } else { d.bytes += files[dn.first].blocks * 512u64 }
             }
+            g.drop()
         }
         d
     })
@@ -659,6 +689,10 @@ priv fn start_log(dir: str, magic: str) -> Result<(str, u64, i32), str> needs { 
     again.push_byte(HEADER)
     again.push_u64_le(tag)
     frame(mut head, again.view_of())
+    let began: std.bytes.Bytes = std.bytes.Bytes.new()
+    began.push_byte(BEGAN)
+    began.push_u64_le(std.sys.Clock.wall().ns.to_u64())
+    frame(mut head, began.view_of())
     // Before there is a log, so that every log gets its end.
     Sys.catch_stop()
     let raw: i32 = -1i32
@@ -683,7 +717,7 @@ priv fn tidy_all(dir: str, mut m: Buffers) needs { std.sys.Fs, std.os.Libc, Sys 
         } else {
             let log: Log = read_log(raw.view_of())
             if !log.dirty || log.entries.len() == 0u64 { continue }
-            tidy(raw.view_of(), log, mut m)
+            if tidy(raw.view_of(), log, mut m) > 0u64 { continue }
         }
         let mark: std.bytes.Bytes = std.bytes.Bytes.new()
         frame(mut mark, [TIDY])
@@ -691,37 +725,63 @@ priv fn tidy_all(dir: str, mut m: Buffers) needs { std.sys.Fs, std.os.Libc, Sys 
     }
 }
 
-/// Removes the temporary files of a run that was killed. Only what is known to be ours goes.
-priv fn tidy(b: [u8], l: Log, mut m: Buffers) needs { std.os.Libc } {
+/// Whether an undo made the file with inode `ino` for entry `e`.
+priv fn is_copy(l: Log, e: Entry, ino: u64) -> bool { l.anew.contains(ino) && l.own.time(e.ino, ino) is .Some(_) }
+
+/// Whether two files are the same in everything but their date.
+priv fn same_all(x: [u8], y: [u8], mut m: Buffers) -> bool needs { std.os.Libc, Sys } {
+    try {
+        lstat(x, mut m.stx)?
+        let (mode, uid, gid, size) = (m.stx.mode, m.stx.uid, m.stx.gid, m.stx.size)
+        lstat(y, mut m.stx)?
+        if (mode & 0xF000u16) != 0x8000u16 || m.stx.mode != mode || m.stx.uid != uid || m.stx.gid != gid || m.stx.size != size { return false }
+        let a: std.os.Fd = open_read(x)?
+        defer std.os.close_quiet(move a)
+        let b: std.os.Fd = open_read(y)?
+        defer std.os.close_quiet(move b)
+        Sys.differ(a.borrow().raw_fd(), b.borrow().raw_fd()) == 0i32 && same_bytes(x, y, size, mut m)?
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// Removes the temporary files of a run that was killed, and puts back what it caught. Only what is known
+/// to be ours goes. Answers how many had to stay, and says which on standard error.
+priv fn tidy(b: [u8], l: Log, mut m: Buffers) -> u64 needs { std.os.Libc, Sys } {
+    let stuck: u64 = 0u64
     for i in 0..l.entries.len() {
-        for k in 0..l.entries[i].count {
-            let path: [u8] = name_of(b, l, l.entries[i].first + k)
-            let e: Entry = l.entry_at(l.entries[i], path, mut m)
+        let e: Entry = l.entries[i]
+        for k in 0..e.count {
+            let path: [u8] = name_of(b, l, e.first + k)
             for undo in 0..2u64 {
                 let t: std.bytes.Bytes = temp_beside(path, (if undo == 1u64 { "u" } else { "s" }), l.tag, e.id, k)
                 if !(try { lstat(t.view_of(), mut m.stx)?; true } catch { _ => false }) { continue }
-                // A link to the kept file, which has other names.
-                let ours: bool = m.stx.ino == e.keep_ino && m.stx.nlink > 1u32
-                let old: bool = m.stx.ino == e.ino && m.stx.size == e.size && stx_mtime(m.stx) == e.mtime
-                let there: bool = try { lstat(path, mut m.stx)?; true } catch { _ => false }
-                let shared: bool = there && m.stx.ino == e.keep_ino
-                // The old file, after its place was taken. Or a copy that undo didn't use yet: once it
-                // is used, the name has another inode.
-                let equal: bool = !(shared && old && undo == 0u64) || (try { same_bytes(t.view_of(), path, e.size, mut m)? } catch { _ => false })
-                if ours || (shared && equal && (old || undo == 1u64)) { std.os.unlink_bytes_quiet(t.view_of()) }
-                // A newer file, which the save caught and had no time to put back. Or the old one, if the
-                // file that took its place was edited just before that.
-                else if shared { let _ = try { std.os.rename_bytes(t.view_of(), path)?; 0i32 } catch { _ => 1i32 } }
-                else {
-                    let w: std.bytes.Bytes = std.bytes.Bytes.new()
-                    w.push_str("bclones: a stopped run left this file, which may be yours: ")
-                    push_escaped(mut w, t.view_of())
-                    w.push_byte('\n')
-                    std.os.write_stderr(w.view_of())
-                }
+                let ino: u64 = m.stx.ino
+                // A link to the file that stayed, which has other names.
+                let link: bool = l.kin.time(e.keep_was, ino) is .Some(_) && m.stx.nlink > 1u32
+                let old: bool = ino == e.ino && m.stx.size == e.size && stx_mtime(m.stx) == e.mtime
+                let code: i32 = try { lstat(path, mut m.stx)?; 0i32 } catch { std.os.Errno { code } => code }
+                let shared: bool = code == 0i32 && l.kin.time(e.keep_was, m.stx.ino) is .Some(_)
+                let done: bool = code == 0i32 && is_copy(l, e, m.stx.ino)
+                // What nobody needs: a link that wasn't used, the old file after its place was taken, a copy
+                // that undo didn't use yet, or the link that its copy replaced.
+                let ours: bool = if undo == 0u64 { link || (shared && old && same_all(t.view_of(), path, mut m)) } else { shared || is_copy(l, e, ino) || (link && (!done || same_all(t.view_of(), path, mut m))) }
+                if ours { std.os.unlink_bytes_quiet(t.view_of()); continue }
+                // Else it is what somebody put there or edited in the last moment, and there was no time to
+                // give it back.
+                let zt: std.bytes.Bytes = zeroed_path(t.view_of())
+                let zp: std.bytes.Bytes = zeroed_path(path)
+                if code == std.os.ENOENT && Sys.rename_free(zt.view_of(), zp.view_of()) == 0i32 { continue }
+                if (if undo == 0u64 { shared } else { done }) && Sys.exchange(zt.view_of(), zp.view_of()) == 0i32 { std.os.unlink_bytes_quiet(t.view_of()); continue }
+                stuck += 1u64
+                if stuck > 5u64 { continue }
+                let w: std.bytes.Bytes = std.bytes.Bytes.new()
+                w.push_str("bclones: a stopped run left this file, which may be yours. Move or delete it: ")
+                push_escaped(mut w, t.view_of())
+                w.push_byte('\n')
+                std.os.write_stderr(w.view_of())
             }
         }
     }
+    stuck
 }
 
 /// Why `waste` counts more than `save` can free.
@@ -898,7 +958,9 @@ priv fn now(path: [u8], e: Entry, mut m: Buffers) -> Now needs { std.os.Libc } {
 }
 
 /// A copy that is ready to change places with the file it was made from.
-priv struct Copy { entry: u64, name: u64, temp: std.bytes.Bytes, ino: u64, size: u64, seen: i64, when: i64, edited: bool }
+/// `changed`: the time of the last change of that file, from before it was read. `hot`: that was so short ago
+/// that a later edit could have the same one.
+priv struct Copy { entry: u64, name: u64, temp: std.bytes.Bytes, ino: u64, size: u64, seen: i64, when: i64, edited: bool, changed: i64, hot: bool }
 
 /// Makes a copy of `path` next to it, with the owner, permissions, attributes and time it had.
 priv fn make_copy(path: [u8], e: Entry, move temp: std.bytes.Bytes, entry: u64, name: u64, mut m: Buffers) -> Copy needs { std.os.Libc, Sys } fails { std.os.Errno } {
@@ -912,11 +974,20 @@ priv fn make_copy(path: [u8], e: Entry, move temp: std.bytes.Bytes, entry: u64, 
     defer std.os.close_quiet(move src)
     let dst: std.os.Fd = open_path(temp.view_of(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600u32)?
     defer std.os.close_quiet(move dst)
+    let changed: i64 = 0i64
+    let fresh: bool = true
     try {
+        // The new file tells what time it is for the file system.
+        lstat(temp.view_of(), mut m.stx)?
+        let time: i64 = stx_ctime(m.stx)
+        lstat(path, mut m.stx)?
+        changed = stx_ctime(m.stx)
+        fresh = hot(changed, time)
         let at: u64 = 0u64
         while at < size {
             let want: u64 = std.num.min(READ, size - at)
-            if !full_read(src, mut m.a, at, want)? { fail std.os.Errno { code: std.os.EIO } }
+            // Somebody is writing to it.
+            if !full_read(src, mut m.a, at, want)? { fail std.os.Errno { code: std.os.EBUSY } }
             std.os.write_all(dst, m.a.view_range(0u64, want))?
             at += want
         }
@@ -935,20 +1006,69 @@ priv fn make_copy(path: [u8], e: Entry, move temp: std.bytes.Bytes, entry: u64, 
         if list != 0i32 { fail std.os.Errno { code: list } }
         lstat(temp.view_of(), mut m.stx)?
     } catch { x => { std.os.unlink_bytes_quiet(temp.view_of()); fail x } }
-    Copy { entry, name, ino: m.stx.ino, size, seen, when: mtime, edited: edited || mode != e.mode, temp }
+    Copy { entry, name, ino: m.stx.ino, size, seen, when: mtime, edited: edited || mode != e.mode, temp, changed, hot: fresh }
+}
+
+/// Where an undo writes down which files it made: its own log, and those of earlier runs.
+priv struct Book { dir: str, file: str, older: Vec<str> }
+
+/// Writes down a copy that is about to be used. Answers an errno, or 0.
+priv fn Book.note(k: Book, e: Entry, c: Copy) -> i32 needs { std.os.Libc, Sys } {
+    let pair: std.bytes.Bytes = std.bytes.Bytes.new()
+    pair.push_byte(COPY)
+    pair.push_u64_le(e.id)
+    pair.push_u64_le(c.ino)
+    let move_: std.bytes.Bytes = std.bytes.Bytes.new()
+    move_.push_byte(MOVE)
+    push_move(mut move_, e.ino, c.ino, c.when)
+    let code: i32 = tell_older(k.dir, [k.file.clone()], pair)
+    let told: i32 = tell_older(k.dir, k.older, move_)
+    if code != 0i32 { code } else { told }
+}
+
+/// Makes a copy that is on the disk and written down.
+priv fn copy_now(path: [u8], e: Entry, move temp: std.bytes.Bytes, entry: u64, name: u64, book: Book, mut m: Buffers) -> Copy needs { std.os.Libc, Sys } fails { std.os.Errno } {
+    let tries: u64 = 0u64
+    let c: Copy = loop {
+        tries += 1u64
+        let made: Result<Copy, i32> = try { .Ok(make_copy(path, e, temp.clone(), entry, name, mut m)?) } catch { std.os.Errno { code } => .Err(code) }
+        match move made {
+            .Ok(c) => break c,
+            // Gives whoever writes to it a moment.
+            .Err(code) => { if code != std.os.EBUSY || tries == 20u64 { fail std.os.Errno { code } }; Sys.pause() },
+        }
+    }
+    let code: i32 = book.note(e, c)
+    if code == 0i32 { code = Sys.sync_disk(zeroed_path(c.temp.view_of()).view_of()) }
+    if code != 0i32 { std.os.unlink_bytes_quiet(c.temp.view_of()); fail std.os.Errno { code } }
+    c
 }
 
 /// Puts a copy, which has to be on the disk by now, in the place of `path`. If the file is edited at
 /// that moment, takes a new copy, a few times. False when somebody replaced it.
-priv fn settle(path: [u8], e: Entry, mut c: Copy, mut m: Buffers) -> bool needs { std.os.Libc, Sys } fails { std.os.Errno } {
+priv fn settle(path: [u8], e: Entry, mut c: Copy, mut g: Grip, book: Book, mut m: Buffers) -> bool needs { std.os.Libc, Sys } fails { std.os.Errno } {
     let zp: std.bytes.Bytes = zeroed_path(path)
     for _ in 0..8u64 {
         let zt: std.bytes.Bytes = zeroed_path(c.temp.view_of())
-        if swap_in(zt.view_of(), zp.view_of(), e.keep_ino, c.seen, c.size, .None, .Some(Sure {}), mut m)? { return true }
+        let y: i32 = -1i32
+        defer { if y >= 0i32 { std.os.close_quiet(move std.os.from_raw(y)) } }
+        let code: i32 = try {
+            lstat(path, mut m.stx)?
+            if m.stx.ino == e.keep_ino {
+                g.take(path, e.keep_ino, stx_dev(m.stx), mut m)?
+                y = std.os.into_raw(move open_read(c.temp.view_of())?)
+            }
+            0i32
+        } catch { std.os.Errno { code } => code }
+        if code != 0i32 && !moved_on(code) { std.os.unlink_bytes_quiet(c.temp.view_of()); fail std.os.Errno { code } }
+        // If this fails, what is under the temporary name may be somebody's file, and has to stay.
+        if y >= 0i32 && swap_in(zt.view_of(), zp.view_of(), e.keep_ino, c.seen, c.size, .None, Sure { a: if g.held { g.fd } else { -1i32 }, bytes: !g.held || c.hot || c.changed != g.since, x: g.fd, y }, mut m)? { return true }
+        // Somebody may be waiting to edit it.
+        g.drop()
+        // After a swap that was taken back it is gone already.
+        if y < 0i32 { std.os.unlink_bytes_quiet(c.temp.view_of()) }
         if !(now(path, e, mut m) == Now.Shared) { return false }
-        c = make_copy(path, e, c.temp.clone(), c.entry, c.name, mut m)?
-        let code: i32 = Sys.sync_disk(zeroed_path(c.temp.view_of()).view_of())
-        if code != 0i32 { std.os.unlink_bytes_quiet(c.temp.view_of()); fail std.os.Errno { code } }
+        c = copy_now(path, e, c.temp.clone(), c.entry, c.name, book, mut m)?
     }
     std.os.unlink_bytes_quiet(c.temp.view_of())
     fail std.os.Errno { code: std.os.EBUSY }
@@ -959,18 +1079,21 @@ priv fn settle(path: [u8], e: Entry, mut c: Copy, mut m: Buffers) -> bool needs 
 priv enum Joined { Yes, Gone, Differs }
 
 /// Puts a link to `copy` in the place of `path`, for a file that had several names.
-priv fn join_again(path: [u8], copy: [u8], e: Entry, temp: std.bytes.Bytes, mut m: Buffers) -> Joined needs { std.os.Libc, Sys } fails { std.os.Errno } {
+priv fn join_again(path: [u8], copy: [u8], e: Entry, temp: std.bytes.Bytes, mut g: Grip, mut m: Buffers) -> Joined needs { std.os.Libc, Sys } fails { std.os.Errno } {
     let zt: std.bytes.Bytes = zeroed_path(temp.view_of())
     let zp: std.bytes.Bytes = zeroed_path(path)
     for _ in 0..8u64 {
-        lstat(copy, mut m.stx)?
-        let mode: u16 = m.stx.mode
         lstat(path, mut m.stx)?
+        if m.stx.ino != e.keep_ino { return Joined.Gone }
         let size: u64 = m.stx.size
         let seen: i64 = stx_mtime(m.stx)
-        if m.stx.mode != mode || !same_bytes(copy, path, size, mut m)? { return Joined.Differs }
+        g.take(path, e.keep_ino, stx_dev(m.stx), mut m)?
+        if !same_all(copy, path, mut m) { g.drop(); return Joined.Differs }
+        let y: std.os.Fd = open_read(copy)?
+        defer std.os.close_quiet(move y)
         std.os.link_bytes(copy, temp.view_of())?
-        if swap_in(zt.view_of(), zp.view_of(), e.keep_ino, seen, size, .None, .Some(Sure {}), mut m)? { return Joined.Yes }
+        if swap_in(zt.view_of(), zp.view_of(), e.keep_ino, seen, size, .None, Sure { a: if g.held { g.fd } else { -1i32 }, bytes: !g.held, x: g.fd, y: y.borrow().raw_fd() }, mut m)? { return Joined.Yes }
+        g.drop()
         if !(now(path, e, mut m) == Now.Shared) { return Joined.Gone }
     }
     fail std.os.Errno { code: std.os.EBUSY }
@@ -997,34 +1120,30 @@ priv fn Tally.fault(mut t: Tally, what: str, path: [u8], code: i32) {
 
 priv fn name_of(b: [u8], l: Log, i: u64) -> [u8] { b[l.names[i].off..(l.names[i].off + l.names[i].len)] }
 
-/// Whether this is the file of entry `e` from before the save, or the copy that a later undo made of it.
-/// `began`: when the log was made. A younger file with that inode is a new one that got it by chance.
+/// Whether this is the file of entry `e` from before the save, or a copy that an undo made of it.
+/// `began`: when the save did. A younger file with that inode is a new one that got it by chance, and so
+/// may be one whose age nobody knows.
 priv fn is_old(l: Log, e: Entry, s: std.os.StatxBuf, began: i64) -> bool {
-    let known: bool = if l.own.time(e.ino, s.ino) is .Some(t) { t == e.mtime } else { false }
-    known && (l.anew.contains(s.ino) || born(s) <= began) && unedited(e, s, e.mtime)
+    l.own.time(e.ino, s.ino) is .Some(_) && (l.anew.contains(s.ino) || (born(s) != 0i64 && began != 0i64 && born(s) <= began)) && (s.mode & 0xF000u16) == 0x8000u16
 }
-priv fn unedited(e: Entry, s: std.os.StatxBuf, mtime: i64) -> bool { (s.mode & 0xF000u16) == 0x8000u16 && stx_mtime(s) == mtime && s.size == e.size && (s.mode & 0xFFFu16).to_u32() == e.mode }
 
 /// Whether the names of entry `i` that still share can become links to its name `o`, which has the file
-/// from before the save. Only if that has no names elsewhere, and if both are as the save left them.
+/// from before the save, or a copy. Only if that has no names elsewhere, and if nobody edited one of them.
 priv fn can_join(b: [u8], l: Log, i: u64, o: u64, k: u64, mut m: Buffers) -> bool needs { std.os.Libc, Sys } {
     let e: Entry = l.entries[i]
     let x: [u8] = name_of(b, l, e.first + o)
     let y: [u8] = name_of(b, l, e.first + k)
     try {
         lstat(x, mut m.stx)?
-        let (ino, dev, links) = (m.stx.ino, stx_dev(m.stx), m.stx.nlink.to_u64())
-        let (uid, gid) = (m.stx.uid, m.stx.gid)
+        let (ino, dev, links, time) = (m.stx.ino, stx_dev(m.stx), m.stx.nlink.to_u64(), stx_mtime(m.stx))
         let ours: u64 = 0u64
         for q in 0..e.count { if (try { lstat(name_of(b, l, e.first + q), mut m.stx)?; m.stx.ino == ino && stx_dev(m.stx) == dev } catch { _ => false }) { ours += 1u64 } }
         if ours != links { return false }
+        let was: i64 = l.entry_at(e, y, mut m).keep_mtime
         lstat(y, mut m.stx)?
-        if stx_dev(m.stx) != dev || m.stx.uid != uid || m.stx.gid != gid || !unedited(e, m.stx, l.entry_at(e, y, mut m).keep_mtime) { return false }
-        let c: std.os.Fd = open_read(x)?
-        defer std.os.close_quiet(move c)
-        let d: std.os.Fd = open_read(y)?
-        defer std.os.close_quiet(move d)
-        Sys.differ(c.borrow().raw_fd(), d.borrow().raw_fd()) == 0i32 && same_bytes(x, y, e.size, mut m)?
+        // Each with its own date from before, or a copy of an edited file with the date of that.
+        if stx_dev(m.stx) != dev || !((time == e.mtime && stx_mtime(m.stx) == was) || time == stx_mtime(m.stx)) { return false }
+        same_all(x, y, mut m)
     } catch { std.os.Errno { .. } => false }
 }
 
@@ -1047,8 +1166,9 @@ priv fn undo_some(b: [u8], l: Log, from: u64, to: u64, dir: str, file: str, olde
     moves.push_byte(MOVE)
     let disks: Vec<u64> = []
     let samples: Vec<std.bytes.Bytes> = []
+    let book: Book = Book { dir: dir.clone(), file: file.clone(), older: older.clone() }
     let place: str = "$dir/$file"
-    let began: i64 = try { look_born(place, mut m)?; born(m.stx) } catch { _ => 0i64 }
+    let began: i64 = if l.began != 0i64 { l.began } else { try { look_born(place, mut m)?; born(m.stx) } catch { _ => 0i64 } }
     for i in from..to {
         let have: Option<u64> = .None
         let first: Option<u64> = .None
@@ -1060,15 +1180,14 @@ priv fn undo_some(b: [u8], l: Log, from: u64, to: u64, dir: str, file: str, olde
             match now(path, e, mut m) {
                 Now.Other => {
                     t.other += 1u64
-                    if !(try { lstat(path, mut m.stx)?; l.kin.time(e.keep_was, m.stx.ino) is .Some(_) || m.stx.ino == e.copy } catch { _ => false }) { t.gone.push(e.keep_was) }
+                    if !(try { lstat(path, mut m.stx)?; l.kin.time(e.keep_was, m.stx.ino) is .Some(_) || is_copy(l, e, m.stx.ino) } catch { _ => false }) { t.gone.push(e.keep_was) }
                     // The only one left of those that shared: it needs no copy, but its own date.
-                    if (try { lstat(path, mut m.stx)?; m.stx.ino == e.keep_ino && m.stx.nlink == 1u32 && stx_mtime(m.stx) == e.keep_mtime } catch { _ => false }) {
+                    if (try { lstat(path, mut m.stx)?; m.stx.ino == e.keep_ino && m.stx.nlink == 1u32 && stx_mtime(m.stx) == e.keep_mtime && m.stx.size == e.size } catch { _ => false }) {
                         let (s, ns) = split_time(e.mtime)
                         let _ = Sys.set_times(zeroed_path(path).view_of(), s, ns)
                         push_move(mut moves, e.ino, e.keep_ino, e.mtime)
                     }
                     if e.count > 1u64 && old is .None && (try { look_born(path, mut m)?; is_old(l, e, m.stx, began) } catch { _ => false }) { old = .Some(k) }
-                    if e.copy != 0u64 && have is .None && (try { lstat(path, mut m.stx)?; m.stx.ino == e.copy } catch { _ => false }) { have = .Some(e.first + k) }
                 },
                 Now.Moved => { t.moved += 1u64; t.away.push(e.keep_was) },
                 Now.Unknown { code } => t.fault("can't look at", path, code),
@@ -1083,7 +1202,8 @@ priv fn undo_some(b: [u8], l: Log, from: u64, to: u64, dir: str, file: str, olde
         let e: Entry = l.entry_at(l.entries[i], path, mut m)
         try {
             let c: Copy = make_copy(path, e, temp_beside(path, "u", l.tag, e.id, k), i, k, mut m)?
-            if e.count > 1u64 { pairs.push_u64_le(e.id); pairs.push_u64_le(c.ino) }
+            pairs.push_u64_le(e.id)
+            pairs.push_u64_le(c.ino)
             // An older run may know this file, or have shared it with others, under the inode it had.
             push_move(mut moves, e.ino, c.ino, c.when)
             if !disks.contains(stx_dev(m.stx)) { disks.push(stx_dev(m.stx)); samples.push(zeroed_path(c.temp.view_of())) }
@@ -1104,6 +1224,8 @@ priv fn undo_some(b: [u8], l: Log, from: u64, to: u64, dir: str, file: str, olde
         copies.clear()
         warn(mut t.warnings, "the disk can't take the copies in", l.entries[from].keep_of(b), bad)
     }
+    let g: Grip = Grip {}
+    defer g.drop()
     let next: u64 = 0u64
     let s: u64 = 0u64
     while s < shared.len() {
@@ -1119,14 +1241,12 @@ priv fn undo_some(b: [u8], l: Log, from: u64, to: u64, dir: str, file: str, olde
                 if t.full || Sys.stopping() != 0i32 { t.left += 1u64; continue }
                 let temp: std.bytes.Bytes = temp_beside(path, "u", l.tag, e.id, k)
                 try {
-                    let how: Joined = join_again(path, name_of(b, l, c), e, temp, mut m)?
+                    let how: Joined = join_again(path, name_of(b, l, c), e, temp, mut g, mut m)?
                     if how == Joined.Yes { t.back(path, mut m) }
                     else if how == Joined.Gone { t.other += 1u64 }
                     else {
-                        let own: Copy = make_copy(path, e, temp, i, k, mut m)?
-                        let flushed: i32 = Sys.sync_disk(zeroed_path(own.temp.view_of()).view_of())
-                        if flushed != 0i32 { std.os.unlink_bytes_quiet(own.temp.view_of()); fail std.os.Errno { code: flushed } }
-                        if settle(path, e, mut own, mut m)? { t.back(path, mut m); t.edited += 1u64 } else { t.other += 1u64 }
+                        let own: Copy = copy_now(path, e, temp, i, k, book, mut m)?
+                        if settle(path, e, mut own, mut g, book, mut m)? { t.back(path, mut m); t.edited += 1u64 } else { t.other += 1u64 }
                     }
                 } catch { std.os.Errno { code } => t.fault("can't restore", path, code) }
                 continue
@@ -1134,7 +1254,7 @@ priv fn undo_some(b: [u8], l: Log, from: u64, to: u64, dir: str, file: str, olde
             if next == copies.len() || copies[next].entry != i || copies[next].name != k { t.left += 1u64; continue }
             if Sys.stopping() != 0i32 { std.os.unlink_bytes_quiet(copies[next].temp.view_of()); t.left += 1u64; continue }
             try {
-                if settle(path, e, mut copies[next], mut m)? {
+                if settle(path, e, mut copies[next], mut g, book, mut m)? {
                     t.back(path, mut m)
                     copy = .Some(e.first + k)
                     if copies[next].edited { t.edited += 1u64 }
@@ -1161,7 +1281,7 @@ priv fn account(b: [u8], l: Log, away: Vec<u64>, other: Vec<u64>, mut m: Buffers
             if !(try { lstat(path, mut m.stx)?; true } catch { _ => false }) { continue }
             if l.kin.time(e.keep_was, m.stx.ino) is .None || found.time(e.keep_was, m.stx.ino) is .Some(_) { continue }
             found.add(e.keep_was, m.stx.ino, 0i64)
-            if m.stx.nlink.to_u64() > e.keep_links { moved += m.stx.nlink.to_u64() - e.keep_links }
+            if m.stx.nlink.to_u64() > e.keep_links && !l.merged.contains(m.stx.ino) { moved += m.stx.nlink.to_u64() - e.keep_links }
         }
     }
     // A name of a project that is gone is settled if a file of the family is there: `moved` has it if
@@ -1245,26 +1365,33 @@ pub fn undo_main(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.sys.E
     if forget {
         // Leftovers of the save, or of an undo that was stopped.
         let m: Buffers = Buffers { a: std.bytes.Bytes.new(), b: std.bytes.Bytes.new(), stx: std.os.zero_statx() }
-        tidy(raw.view_of(), log, mut m)
+        let _ = tidy(raw.view_of(), log, mut m)
         let moves: std.bytes.Bytes = std.bytes.Bytes.new()
         moves.push_byte(MOVE)
+        let merged: std.bytes.Bytes = std.bytes.Bytes.new()
+        merged.push_byte(MERGED)
         for e in log.entries {
             // Under each inode that it has now. An undo that was stopped may have given some their own.
             for k in 0..e.count {
-                if (try { lstat(name_of(raw.view_of(), log, e.first + k), mut m.stx)?; true } catch { _ => false }) { push_move(mut moves, e.ino, m.stx.ino, stx_mtime(m.stx)) }
+                // Not something new that has the name.
+                if !(try { lstat(name_of(raw.view_of(), log, e.first + k), mut m.stx)?; true } catch { _ => false }) { continue }
+                let shares: bool = log.kin.time(e.keep_was, m.stx.ino) is .Some(_)
+                if shares || is_copy(log, e, m.stx.ino) { push_move(mut moves, e.ino, m.stx.ino, stx_mtime(m.stx)) }
+                if shares { merged.push_u64_le(m.stx.ino) }
             }
         }
         let told: i32 = tell_older(dir, all, moves)
+        if told == 0i32 { told = tell_older(dir, all, merged) }
         if told != 0i32 { return stop(json, "can't write to the logs of earlier runs: ${std.sys.io_of(told, "").kind}; nothing was changed") }
         try { std.sys.Fs.rename(name, away)? } catch { e => return stop(json, "can't put the undo log away: ${e.kind}") }
         if json { out.push_str("{\"forgotten\":$names,\"earlier_saves\":${all.len()}}\n") }
         else { push_commas(mut out, names); out.push_str(" files stay as they are. The log is now $away\n") }
-        return say(out)
+        return if say(out) == 0u8 { 0u8 } else { 1u8 }
     }
     let b: [u8] = raw.view_of()
     let m: Buffers = Buffers { a: std.bytes.Bytes.zeroed(READ), b: std.bytes.Bytes.new(), stx: std.os.zero_statx() }
     // Leftovers of the save, or of an undo that was stopped.
-    tidy(b, log, mut m)
+    let stuck: u64 = tidy(b, log, mut m)
     // For the next run, in case this one is killed. On a full disk there may be no room to say so.
     let begun: std.bytes.Bytes = std.bytes.Bytes.new()
     frame(mut begun, [UNDOING])
@@ -1284,6 +1411,7 @@ pub fn undo_main(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.sys.E
         at = to
     }
     if show { std.os.write_stderr("\r                         \r") }
+    t.left += stuck
     // Shared files that lost their place: moved, or linked by somebody else.
     let lost: u64 = 0u64
     if t.left == 0u64 {

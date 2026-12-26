@@ -1,0 +1,44 @@
+"""What an audit of 0.5 found: runs that were killed or forgotten, and what others do in between.
+usage: audit_test.py BCLONES. Needs cc, and on Linux strace."""
+import json, os, shutil, subprocess as sp, sys
+from system import MAC, build, folder, full, hit, load
+B = os.path.abspath(sys.argv[1]); R = folder("baudit-"); E = os.path.realpath(R if MAC else __import__("tempfile").mkdtemp(prefix=".baudit-", dir=os.path.expanduser("~"))); fails = total = 0; T=1700000000*10**9; K="node_modules/p"
+def new(n,base=R): D=f"{base}/{n}{'-disk' if base != R else ''}"; [os.makedirs(f"{D}/{s}") for s in ("home","state","cache","w")]; return D
+def b(D,*a,pre=(),**e): return sp.run([*pre,B,*a],env={**os.environ,"HOME":D+"/home","XDG_STATE_HOME":D+"/state","XDG_CACHE_HOME":D+"/cache",**e},capture_output=True,text=True,timeout=80)
+def put(p,d=b"A"*4096,t=T): os.makedirs(os.path.dirname(p),exist_ok=True); open(p,"wb").write(d); os.utime(p,ns=(t,t)); return p
+def proj(D,**names): return {q:[put(f"{D}/w/{q}/{K}/{n[0]}")]+[os.link(f"{D}/w/{q}/{K}/{n[0]}",f"{D}/w/{q}/{K}/{x}") or f"{D}/w/{q}/{K}/{x}" for x in n[1:]] for q,n in names.items()}
+rd=lambda p: open(p,"rb").read(); same=os.path.samefile; J=lambda p: json.loads(p.stdout) if p.stdout[:1]=="{" else {}
+def temps(D): return [n for _,ds,fs in os.walk(D+"/w") for n in ds+fs if ".bclones-tmp" in n]
+def res(n,good,info=""):
+    global fails, total
+    total += 1
+    if not good: fails += 1; print("FAILED:", n, str(info)[:700])
+KILL=lambda call,k: hit(R, call, "SIGKILL", k)
+build(R, "worst_moment", *["inject"] * MAC); WM=R+"/worst_moment.so"; W=load(WM,MODE="run")
+try:
+    D=new("1a"); p=proj(D,a="f",b="f"); a,c=p["a"][0],p["b"][0]; b(D,"save","--apply",D+"/w"); b(D,"undo",KILL="1",RUN=f"rm '{c}' && printf NEW > '{c}'",**W); u=b(D,"undo","--json"); res("1a new file, undo killed",rd(c)==b"NEW" and not temps(D),(u.stdout,temps(D)))
+    D=new("1b"); p=proj(D,a="f",b="f"); a,c=p["a"][0],p["b"][0]; b(D,"save","--apply",D+"/w"); b(D,"undo",KILL="1",RUN=f"printf EDITED > '{a}'",**W); u=b(D,"undo","--json"); res("1b edit, undo killed",rd(c)==rd(a)==b"EDITED" and not same(a,c) and not temps(D),u.stdout)
+    D=new("2"); p=proj(D,a="f",b="f"); c=p["b"][0]; b(D,"save","--apply","-t1",D+"/w",KILL="1",RUN=f"for f in {p['a'][0]} {c}; do rm $f && mkdir $f && echo S > $f/keep; done",**W); b(D,"undo","--json"); res("2 folder caught",not temps(D),temps(D))
+    D=new("3a",E); p=proj(D,a=["f1","f2","f3","f4","f5"],b=["f1","f2"]); f,g=p["b"]; b(D,"save","--apply",D+"/w"); b(D,"undo",**KILL("syncfs",1)); [os.makedirs(D+"/w/"+q) for q in ("e1","e2")]; b(D,"save","--apply",D+"/w/e1",D+"/w/e2"); os.unlink(f); put(f); os.link(f,D+"/w/precious"); u=b(D,"undo","--json"); res("3a copy inode reused",not same(g,D+"/w/precious"),u.stdout)
+    D=new("3b"); p=proj(D,a=["f1","f2","f3"],b=["f1","f2"]); f,g=p["b"]; b(D,"save","--apply",D+"/w"); b(D,"undo",**KILL("renameat2",2)); o=[q for q in (f,g) if not same(q,p["a"][0])]; s=[q for q in (f,g) if same(q,p["a"][0])]; res("3b setup",len(o)==1,o); os.link(o[0],D+"/w/precious"); u=b(D,"undo","--json"); res("3b copy linked elsewhere",not same(s[0],D+"/w/precious"),u.stdout)
+    D=new("3c"); p=proj(D,a=["f1","f2","f3"],b=["f1","f2"]); f,g=p["b"]; b(D,"save","--apply",D+"/w"); b(D,"undo",**KILL("renameat2",2)); s=[q for q in (f,g) if same(q,p["a"][0])]; os.setxattr(s[0],"user.s",b"1"); u=b(D,"undo","--json"); res("3c attribute since",os.listxattr(s[0])==["user.s"],u.stdout)
+    for base in dict.fromkeys((R,E)):
+        D=new("4",base); p=proj(D,a=["f1","f2","f3"],b=["f1","f2"]); f,g=p["b"]; b(D,"save","--apply",D+"/w"); b(D,"undo",**KILL("renameat2",2)); b(D,"save","--apply",D+"/w"); u=[b(D,"undo","--json").stdout for _ in "12"]; res("4 save, killed undo, save, undos",same(f,g) and not same(f,p["a"][0]),u)
+    D=new("6a"); p=proj(D,a="x",b="x",c="x"); f=p["b"][0]; b(D,"save","--apply",D+"/w/a",D+"/w/b"); b(D,"save","--apply",D+"/w"); os.unlink(f); put(f,b"NEW",175*10**16); b(D,"undo","--forget"); u=b(D,"undo","--json"); res("6a forget, new file's date",os.stat(f).st_mtime_ns==175*10**16,u.stdout)
+    D=new("6b"); p=proj(D,a="x",b="x",c="x"); f=p["b"][0]; b(D,"save","--apply",D+"/w/a",D+"/w/b"); b(D,"delete","--apply",D+"/w/b","--keep",D+"/w/a"); put(f,b"NEW",175*10**16); os.link(f,D+"/w/precious"); j=J(b(D,"undo","--forget","--json")); u=b(D,"undo","--json"); res("6b forget a delete, new file linked",same(f,D+"/w/precious") and os.stat(f).st_mtime_ns==175*10**16 and j.get("there_again")==0,(j,u.stdout))
+    D=new("7"); p=proj(D,a="x",b="x",c=["x1","x2","x3","x4","x5"]); b(D,"save","--apply",D+"/w/a",D+"/w/b"); b(D,"save","--apply",D+"/w"); v=b(D,"undo","--json",RUN=f"printf EDITED > '{p['c'][0]}'",**W); u=b(D,"undo","--json"); res("7 retry, then older undo",not same(p["a"][0],p["b"][0]),(v.stdout,v.stderr,u.stdout))
+    for how,cmd,chk in (("chmod","chmod 700 {f}",lambda f: os.stat(f).st_mode&0o777==0o700),("xattr",("xattr -w user.s 1 '{f}'" if MAC else "python3 -c \"import os; os.setxattr('{f}','user.s',b'1')\""),lambda f: "user.s" in os.listxattr(f))):
+        D=new("8a"+how); p=proj(D,a=["f","g"],b="f"); f=p["b"][0]; os.chmod(f,0o644); [os.chmod(q,0o644) for q in p["a"]]; b(D,"save","--apply",D+"/w",RUN=cmd.format(f=f),**W); res("8a save, "+how,chk(f))
+        D=new("8b"+how); [put(f"{D}/w/{q}/f") for q in ("keep","copy")]; f=D+"/w/copy/f"; b(D,"delete","--apply",D+"/w/copy","--keep",D+"/w/keep",RUN=cmd.format(f=f),**W); res("8b delete, "+how,os.path.exists(f) and chk(f))
+        D=new("8c"+how); p=proj(D,a="f",b="f"); f=p["b"][0]; b(D,"save","--apply",D+"/w"); u=b(D,"undo","--json",**load(WM,AT="syncfs",RUN=cmd.format(f=f))); res("8c undo, "+how,chk(f) and chk(p["a"][0]),u.stdout)
+    D=new("9a"); k=put(D+"/w/keep/f"); os.makedirs(D+"/w/copy"); os.link(k,D+"/w/copy/f"); os.setxattr(k,"user.s",b"1"); b(D,"delete","--apply",D+"/w/copy","--keep",D+"/w/keep"); os.removexattr(k,"user.s"); u=J(b(D,"undo","--json")); res("9a same file lost its attribute",u.get("original_changed")==1,u)
+    D=new("9b"); k,f=put(D+"/w/keep/f"),put(D+"/w/copy/f1"); [os.setxattr(q,"user.o",b"1") for q in (k,f)]; os.link(f,D+"/w/copy/f2"); b(D,"delete","--apply",D+"/w/copy","--keep",D+"/w/keep"); put(f); os.chmod(f,os.stat(k).st_mode&0o777); os.link(f,D+"/w/precious"); u=J(b(D,"undo","--json")); g=D+"/w/copy/f2"; res("9b new file with one of the names",os.path.exists(g) and not same(g,f) and os.listxattr(g)==["user.o"],u)
+    D=new("10"); [put(f"{D}/w/{q}") for q in ("keep/f","copy/f1")]; os.link(D+"/w/copy/f1",D+"/w/copy/f2"); open(R+"/ed.py","w").write("import os,sys\np=sys.argv[1]; s=os.stat(p); f=open(p,'r+b'); f.write(b'CHANGED!'); f.close(); os.utime(p,ns=(s.st_atime_ns,s.st_mtime_ns))\n"); b(D,"delete","--apply",D+"/w/copy","--keep",D+"/w/keep",NO_LEASE="1",RUN=f"python3 {R}/ed.py {D}/w/copy/f1",**W); res("10 no lease, first of two names",len(os.listdir(D+"/w/copy"))==2,os.listdir(D+"/w/copy"))
+    D=new("11"); p=proj(D,a="f1",b="f1",c=["f1","f2","f3","f4","f5"]); b(D,"save","--apply",D+"/w/a",D+"/w/b"); b(D,"save","--apply",D+"/w"); b(D,"undo"); b(D,"undo",**load(WM,KILL="1",MODE="none")); u=b(D,"undo","--json"); res("11 undo killed after another undo",not temps(D) and J(u).get("complete") is not None and not same(p["a"][0],p["b"][0]),(temps(D),u.stdout))
+    D=new("12"); [os.makedirs(f"{D}/w/{q}") for q in ("keep","copy")]; [os.symlink("orig",f"{D}/w/{q}/l") for q in ("keep","copy")]; l=D+"/w/copy/l"; b(D,"delete","--apply",D+"/w/copy","--keep",D+"/w/keep",KILL="1",RUN=f"ln -sfn IMPORTANT {l}",**W); os.path.lexists(l) or os.symlink("orig",l); b(D,"undo","--json"); res("12 other link aside","IMPORTANT" in [os.readlink(f"{D}/w/copy/{n}") for n in os.listdir(D+"/w/copy")])
+    D=new("13"); p=proj(D,a="x",b="x",c=["x1","x2","x3","x4","x5"]); b(D,"save","--apply",D+"/w/a",D+"/w/b"); b(D,"save","--apply",D+"/w"); b(D,"undo","--forget"); u=b(D,"undo","--json"); res("13 save, save, forget, undo",u.returncode==0 and J(u).get("complete") is True and not same(p["a"][0],p["b"][0]),u.stdout)
+    D=new("14"); [put(f"{D}/w/{q}/node_modules/{i}/{k}",b"%d"%(i*9+k)*30) for q in "ab" for i in range(200) for k in range(5)]; r=[J(b(D,"save","--json","-t","32",D+"/w",pre=("sh","-c",f'ulimit -n {n}; exec "$@"',"sh"))) for n in (16,20,1024)]; res("14 few open files",r[0].get("files")==r[1].get("files")==r[2]["files"]==1000 and r[0]["unread"]==0,[x.get("files") for x in r])
+    D=new("18"); proj(D,a="f",b="f"); b(D,"save","--apply",D+"/w"); r=sp.run([B,"undo","--forget","--json"],stdout=full(),env={**os.environ,"XDG_STATE_HOME":D+"/state"},stderr=-3).returncode; res("18 forget with a lost answer",r==1,r)
+    print(f"{total - fails} of {total} checks passed")
+finally: shutil.rmtree(R); shutil.rmtree(E, ignore_errors=True)
+sys.exit(bool(fails))

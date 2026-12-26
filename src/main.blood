@@ -131,7 +131,7 @@ priv fn run(move o: Options, args: Vec<std.bytes.Bytes>) -> u8
     // Paths from the command line have to exist. Those from standard input may be gone by now.
     let named: u64 = o.paths.len()
     let base: std.bytes.Bytes = try { real_path(b".")? } catch { std.os.Errno { .. } => return fault("can't find the current directory") }
-    let threads: u64 = std.num.clamp(if o.threads > 0u64 { o.threads } else { std.os.cpu_count() }, 1u64, 64u64)
+    let threads: u64 = fit(std.num.clamp(if o.threads > 0u64 { o.threads } else { std.os.cpu_count() }, 1u64, 64u64), PassOn.open_files())
     let cfg: ScanCfg = ScanCfg {
         depth: o.depth, hidden: o.hidden, no_ignore: o.no_ignore, one_fs: o.one_fs, min: o.min, max: o.max,
     }

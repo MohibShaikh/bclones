@@ -15,6 +15,7 @@ run waste python3 tools/waste_test.py ./bclones &
 run folders python3 tools/folders_test.py ./bclones 600 &
 run save-ram python3 tools/save_test.py ./bclones &
 run delete python3 tools/delete_test.py ./bclones &
+run audit python3 tools/audit_test.py ./bclones &
 run limits python3 tools/limits_test.py ./bclones &
 run compare python3 tools/compare.py ./bclones "$1" /usr/share/doc &
 arch=$(uname -sm | sed "s/Linux x86_64/amd64/; s/Linux aarch64/arm64/")

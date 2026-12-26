@@ -12,6 +12,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
+#include <time.h>
 #include <unistd.h>
 
 // ---- What Linux and macOS call by different names.
@@ -56,7 +57,7 @@ static int by_system(const char *name) { return !strncmp(name, "security.", 9); 
 static int label(const char *name) { return !strcmp(name, "security.selinux"); }
 static int fixed(int fd) {
     struct statx x;
-    return !statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &x) && (x.stx_attributes & (STATX_ATTR_IMMUTABLE | STATX_ATTR_APPEND));
+    return statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &x) || (x.stx_attributes & (STATX_ATTR_IMMUTABLE | STATX_ATTR_APPEND));
 }
 static int to_disk(int fd) { return fsync(fd); }
 #endif
@@ -267,6 +268,8 @@ void bclones_catch_stop(void) {
     umask(077);
     sigaction(SIGINT, &a, 0), sigaction(SIGTERM, &a, 0), sigaction(SIGHUP, &a, 0);
 }
+// Waits for 10 milliseconds.
+void bclones_pause(void) { struct timespec t = {.tv_nsec = 10000000}; nanosleep(&t, 0); }
 int32_t bclones_stopping(void) { return stopping; }
 
 // Appends to a log and waits for the disk. If that fails, the log is as it was. Returns an errno, or 0.
@@ -647,6 +650,8 @@ int32_t bclones_write_holes(int32_t fd, const char *data, size_t len, uint64_t a
     }
     return 0;
 }
+
+int32_t bclones_set_size(int32_t fd, uint64_t size) { return ftruncate(fd, (off_t)size) ? errno : 0; }
 
 // Whether the file `name` in folder `dir` is a clone on APFS: other files use the same space, so that
 // deleting it frees nothing. `cp -c`, the Finder, pnpm, bun and uv make those.
