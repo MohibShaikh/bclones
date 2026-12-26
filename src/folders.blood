@@ -294,7 +294,7 @@ pub fn folders_main(args: Vec<std.bytes.Bytes>) -> u8
     }
     if o.paths.len() == 0u64 { return stop(o.json, "no paths given; try: bclones folders .") }
     let began: i64 = std.sys.Clock.wall().ns
-    let threads: u64 = std.num.clamp(if o.threads > 0u64 { o.threads } else { std.os.cpu_count() }, 1u64, 64u64)
+    let threads: u64 = fit(std.num.clamp(if o.threads > 0u64 { o.threads } else { std.os.cpu_count() }, 1u64, 64u64), PassOn.open_files())
     let real: Vec<std.bytes.Bytes> = []
     for i in 0..o.paths.len() {
         let w: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -318,7 +318,7 @@ pub fn folders_main(args: Vec<std.bytes.Bytes>) -> u8
         let code: i32 = try {
             let own: std.os.DirFd = std.os.DirFd.open_dir_bytes(p)?
             defer std.os.DirFd.close_quiet(move own)
-            own.borrow_dir().statx_self(STAT_MASK | MOUNT_MASK, mut stx)?
+            stat_self(own, STAT_MASK | MOUNT_MASK, mut stx)?
             0i32
         } catch { std.os.Errno { code } => code }
         if code != 0i32 { return stop(o.json, "can't read a folder: ${std.sys.io_of(code, "").kind}") }
