@@ -1,7 +1,7 @@
 """Tries to make save and undo lose, change or misreport something, in folders of its own.
 usage: save_test.py BCLONES. Needs cc, git and strace."""
 import glob, hashlib, json, os, random, shutil, signal, stat, subprocess as sp, sys, tempfile, threading, time
-from system import MAC, ODD, build, copy, dated, folder, full as no_room, hit, load
+from system import MAC, ODD, build, copy as copied, dated, folder, full as no_room, hit, load
 B = os.path.abspath(sys.argv[1]); here = os.path.dirname(os.path.abspath(__file__)); T = folder("bsave-"); r = random.Random(int(os.environ.get("SEED", "1"))); fails = total = count = 0
 build(T, "worst_moment", "intruder", *["inject"] * MAC)
 SAME = b"same" * 999

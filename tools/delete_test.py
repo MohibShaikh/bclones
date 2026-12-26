@@ -1,7 +1,7 @@
 """Tries to make delete and its undo lose, change or misreport something, in folders of its own.
 usage: delete_test.py BCLONES [PART...]. Needs cc and strace."""
 import collections, glob, hashlib, json, os, random, resource, shutil, signal, stat, subprocess as sp, sys, tempfile, time
-from system import MAC, ODD, build, copy, dated, folder, full as no_room, hit, load
+from system import MAC, ODD, build, copy as copied, dated, folder, full as no_room, hit, load
 B = os.path.abspath(sys.argv[1]); here = os.path.dirname(os.path.abspath(__file__)); T = folder("bdelete-"); fails = total = count = 0
 build(T, "worst_moment", *["inject"] * MAC)
 def ok(c, what):
@@ -67,7 +67,7 @@ def expected(copy, keep, partly):
 def trees():
     seen = collections.Counter()
     for k in range(int(os.environ.get("ROUNDS", "400"))):
-        r = random.Random(k); d = new(); keep, copy = d + "/keep", d + "/copy"; make(keep, r); copy(keep, copy); how = r.random()
+        r = random.Random(k); d = new(); keep, copy = d + "/keep", d + "/copy"; make(keep, r); copied(keep, copy); how = r.random()
         for _ in range(0 if how < .35 else r.randint(1, 4)):
             q = r.choice([keep, copy, copy]); fs = [f"{b}/{f}" for b, _, fs in os.walk(q) for f in fs]; ds = [b for b, _, _ in os.walk(q)]; x = r.random()
             if x < .3: put(f"{r.choice(ds)}/extra{r.randint(0, 9)}", bytes([r.randint(0, 9)]) * r.choice([0, 3, 5000]))
@@ -100,7 +100,7 @@ def trees():
     ok(min(seen["whole"], seen["part"], seen["nothing"]) > 30 or "ROUNDS" in os.environ, f"too little was tested: {dict(seen)}"); print(dict(seen))
 def small(d):
     for i in range(3): put(f"{d}/keep/s/{i}", bytes([i + 65]) * 5000)
-    os.link(d + "/keep/s/0", d + "/keep/s/zero"); os.symlink("0", d + "/keep/s/l"); put(d + "/keep/e", b""); os.mkdir(d + "/keep/none"); copy(d + "/keep", d + "/copy"); age(d, random.Random(1)); os.chmod(d + "/copy/s/2", 0o4711); return snap(d)
+    os.link(d + "/keep/s/0", d + "/keep/s/zero"); os.symlink("0", d + "/keep/s/l"); put(d + "/keep/e", b""); os.mkdir(d + "/keep/none"); copied(d + "/keep", d + "/copy"); age(d, random.Random(1)); os.chmod(d + "/copy/s/2", 0o4711); return snap(d)
 def killed():
     n = 0
     for act in ("delete", "undo"):
@@ -317,7 +317,7 @@ def mac():
     # An old folder, made anew by the undo of a later run.
     d = new(); [put(f"{d}/{q}/s/f") for q in ("keep", "copy")]; put(d + "/copy/only", b"1"); [os.utime(d + "/copy" + q, ns=(10**18,) * 2) for q in ("/s", "")]; full = snap(d); run(d, "delete", "--apply", "--partly", d + "/copy", "--keep", d + "/keep"); os.unlink(d + "/copy/only"); run(d, "delete", "--apply", d + "/copy", "--keep", d + "/keep"); run(d, "undo"); put(d + "/copy/only", b"1", full[d + "/copy/only"][5]); os.utime(d + "/copy", ns=(10**18,) * 2); p = run(d, "undo", "--json"); ok(p.returncode == 0 and os.stat(d + "/copy").st_mtime_ns == 10**18 and os.stat(d + "/copy/s").st_mtime_ns == 10**18, f"dates of old folders: {p.stdout}"); drop(d)
 def large():
-    d = new(); [put(f"{d}/keep/{i % 97}/{i}", b"%d" % (i % 30011) * 30) for i in range(60000)]; put(d + "/keep/big", os.urandom(40 << 20)); copy(d + "/keep", d + "/copy"); full = snap(d); t = time.time(); p = run(d, "delete", "--apply", "--json", d + "/copy", "--keep", d + "/keep"); ok(p.returncode == 0 and not os.path.exists(d + "/copy"), f"60,000 files: {p.stdout} {p.stderr}"); u = run(d, "undo", "--json"); ok(u.returncode == 0 and snap(d) == full, f"60,000 files back: {u.stdout}"); print(f"60,000 files there and back: {time.time() - t:.1f} s")
+    d = new(); [put(f"{d}/keep/{i % 97}/{i}", b"%d" % (i % 30011) * 30) for i in range(60000)]; put(d + "/keep/big", os.urandom(40 << 20)); copied(d + "/keep", d + "/copy"); full = snap(d); t = time.time(); p = run(d, "delete", "--apply", "--json", d + "/copy", "--keep", d + "/keep"); ok(p.returncode == 0 and not os.path.exists(d + "/copy"), f"60,000 files: {p.stdout} {p.stderr}"); u = run(d, "undo", "--json"); ok(u.returncode == 0 and snap(d) == full, f"60,000 files back: {u.stdout}"); print(f"60,000 files there and back: {time.time() - t:.1f} s")
 try:
     for f in ([globals()[n] for n in sys.argv[2:]] or [rules, trees, moments, killed, undo, audited, again, gaps, mac, power, large]):
         t = time.time(); f(); print(f"{f.__name__}: {time.time() - t:.0f} s", file=sys.stderr)
