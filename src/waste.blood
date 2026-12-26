@@ -159,6 +159,8 @@ priv fn add_up(outs: [ScanOut], files: [FileRec], f: Found) -> Waste {
         let first: u64 = g.first
         for i in g.first..(g.first + g.count) {
             if files[f.nodes[i].first].nlink.to_u64() > f.nodes[i].count { first = i; break }
+            // A clone on a Mac takes no space of its own.
+            if files[f.nodes[i].first].blocks < files[f.nodes[first].first].blocks { first = i }
         }
         for i in g.first..(g.first + g.count) {
             let n: Node = f.nodes[i]
@@ -230,7 +232,7 @@ priv fn lstat(path: [u8], mut stx: std.os.StatxBuf) needs { std.os.Libc } fails 
     z.push_byte(0u8)
     let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
     defer { let _ = std.os.DirFd.into_raw(move cwd) }
-    cwd.statx_in(z, 0u64, path.len, std.os.AT_SYMLINK_NOFOLLOW, STAT_MASK, mut stx)?
+    stat_in(cwd, z, 0u64, path.len, std.os.AT_SYMLINK_NOFOLLOW, STAT_MASK, mut stx)?
 }
 
 /// Prints the first five lines of `w` to standard error, and answers how many there are.
@@ -244,7 +246,9 @@ priv fn print_some(w: [u8]) -> u64 needs { std.os.Libc } {
 }
 
 /// What a search for packages found.
-pub struct Looked { outs: Vec<ScanOut>, files: Vec<FileRec>, found: Found, left: Vec<Left>, warnings: std.bytes.Bytes, threads: u64, uses: Vec<Use>, single: bool }
+pub struct Looked { outs: Vec<ScanOut>, files: Vec<FileRec>, found: Found, left: Vec<Left>, warnings: std.bytes.Bytes, threads: u64, uses: Vec<Use>, single: bool,
+    /// The wall clock from before the search.
+    began: i64 }
 
 /// Whether a folder between the packages and `path` has one of these names in it.
 priv fn between(path: [u8], before: u64, names: Vec<str>) -> bool needs { std.os.Libc } {
@@ -375,7 +379,7 @@ pub fn look(o: WasteOptions, share: bool) -> Result<Looked, str>
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, PassOn, Sys }
 {
     let began: i64 = std.sys.Clock.wall().ns
-    let threads: u64 = std.num.clamp(if o.threads > 0u64 { o.threads } else { std.os.cpu_count() }, 1u64, 64u64)
+    let threads: u64 = fit(std.num.clamp(if o.threads > 0u64 { o.threads } else { std.os.cpu_count() }, 1u64, 64u64), PassOn.open_files())
     let jobs: Vec<Job> = []
     let spinning: bool = false
     let left: Vec<Left> = []
@@ -391,7 +395,7 @@ pub fn look(o: WasteOptions, share: bool) -> Result<Looked, str>
             let n: u64 = p.len()
             let own: std.os.DirFd = std.os.DirFd.open_dir_bytes(p.view_of())?
             defer std.os.DirFd.close_quiet(move own)
-            own.borrow_dir().statx_self(STAT_MASK | MOUNT_MASK, mut stx)?
+            stat_self(own, STAT_MASK | MOUNT_MASK, mut stx)?
             let mount: u64 = stx.spare[0u64]
             for k in 0..jobs.len() {
                 if share && jobs[k].dev == stx_dev(stx) && jobs[k].mount != mount { w.push_str("bclones: these paths are on two mounts of one file system, so the same file could count twice. Use one of them\n") }
@@ -428,7 +432,7 @@ pub fn look(o: WasteOptions, share: bool) -> Result<Looked, str>
     let once: Set<Vec<u8>> = Set.new()
     let kept: Vec<Left> = []
     for l in move left { if once.insert(l.path.view_of().to_vec()) { kept.push(move l) } }
-    .Ok(Looked { outs, files, found, left: kept, warnings, threads: io_threads, uses: settle_uses(move uses), single })
+    .Ok(Looked { outs, files, found, left: kept, warnings, threads: io_threads, uses: settle_uses(move uses), single, began })
 }
 
 pub fn waste_main(args: Vec<std.bytes.Bytes>) -> u8

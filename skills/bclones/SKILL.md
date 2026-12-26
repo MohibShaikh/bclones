@@ -33,6 +33,7 @@ It worked if `complete` is true. If not, after a save:
 - `still_shared`: not restored. The disk may be full. Make room and run it again.
 - `not_found`: names that were replaced, while the file they shared is gone too. Normal after an update of all projects. If the user renamed the folders instead, the renamed ones may still share. The log is kept.
 - `moved`: files that aren't where the save left them, and may still share. Ask the user whether they moved, renamed or deleted a project, or linked files themselves. After a move, move it back and run undo again. Else `bclones undo --forget` puts the log away, if they agree.
+- `left_under_temporary_names`: a run that was killed left files beside something new that has their name. Standard error has their paths. Show them to the user, who may want to keep them. They start with `.bclones-tmp-`.
 - `log_whole` is false: the save was cut off, so files that the log doesn't list may still share. The log is kept.
 
 After a save, don't edit files in `node_modules` or `site-packages` in place. Copy the file, edit the copy, and move it over the original.
@@ -50,7 +51,7 @@ Delete a folder that is a copy. Use this instead of `rm -rf`:
     bclones delete --json COPY --keep ORIGINAL
     bclones delete --apply --json COPY --keep ORIGINAL
 
-The first only looks. For each copy, `goes` is `all`, or `nothing` if `stays` lists something, with the reason in `why`. Tell the user what that is, and don't add `--partly` unless they want the rest gone. Then `goes` is `part`. Never swap COPY and ORIGINAL to make it work. Ask before `--apply`.
+The first only looks. For each copy, `goes` is `all`, or `nothing` if `stays` lists something, with the reason in `why`. `open in a program` means that something is writing to it, so ask the user to close that first. Tell the user what `stays` has, and don't add `--partly` unless they want the rest gone. Then `goes` is `part`. Never swap COPY and ORIGINAL to make it work. Ask before `--apply`.
 
 COPY can't be a symbolic link. Name the real folder.
 

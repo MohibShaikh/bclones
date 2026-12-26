@@ -1,6 +1,7 @@
 """`bclones waste` against a count made here, and proof that bclones writes nothing. usage: waste_test.py BCLONES"""
 import collections, hashlib, json, os, random, re, shutil, subprocess as sp, sys, tempfile
-B = os.path.abspath(sys.argv[1]); T = tempfile.mkdtemp(prefix="bwaste-", dir=os.environ.get("AT", "/dev/shm")); fails = 0
+from system import folder
+B = os.path.abspath(sys.argv[1]); T = folder("bwaste-"); fails = 0
 env = {**os.environ, "HOME": T + "/home", "XDG_CACHE_HOME": "", "XDG_STATE_HOME": "", "XDG_CONFIG_HOME": ""}; os.mkdir(T + "/home")
 def ok(c, what):
     global fails

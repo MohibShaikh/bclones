@@ -1,6 +1,7 @@
 """Many links, few open files, big numbers, full disks. usage: limits_test.py BCLONES"""
 import json, os, resource, shutil, subprocess as sp, sys, tempfile, time
-B = os.path.abspath(sys.argv[1]); T = tempfile.mkdtemp(prefix="blim-", dir="/dev/shm"); fails = 0
+from system import folder, full as no_room
+B = os.path.abspath(sys.argv[1]); T = folder("blim-"); fails = 0
 def ok(c, what):
     global fails
     if not c: fails += 1; print("FAILED:", what)
@@ -16,7 +17,7 @@ try:
     for a in (["-n", str(2**64 - 1)], ["--rf-under", str(2**64 - 1)], ["-n", "4294967295"]): ok(run("group", *a, "twins").returncode == 0, f"{a}")
     os.makedirs(T + "/p/node_modules")
     for a in (["waste", "--json", "p"], ["waste", "p"], ["group", "twins"]):
-        with open("/dev/full", "w") as f: p = sp.run([B, *a], cwd=T, stdout=f, stderr=sp.PIPE, text=True); ok(p.returncode == 2 and "can't write" in p.stderr, f"{a[0]} to a full disk: exit {p.returncode}")
+        with no_room() as f: p = sp.run([B, *a], cwd=T, stdout=f, stderr=sp.PIPE, text=True); ok(p.returncode == 2 and "can't write" in p.stderr, f"{a[0]} to a full disk: exit {p.returncode}")
     with open(T + "/sparse1", "wb") as f: f.truncate(3 * 2**30)
     with open(T + "/sparse2", "wb") as f: f.truncate(3 * 2**30); f.seek(2 * 2**30); f.write(b"x")
     ok("0 redundant" in run("group", "sparse1", "sparse2").stderr, "two large sparse files that differ")

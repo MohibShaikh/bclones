@@ -1,7 +1,8 @@
 """Tries to make bclones trust a stale hash. usage: cache_test.py BCLONES [ROUNDS]"""
 import json, os, random, shutil, subprocess, sys, tempfile, time
+from system import folder
 B, rounds = os.path.abspath(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 10
-top = tempfile.mkdtemp(prefix="bcache-", dir=os.environ.get("AT", "/dev/shm")); d = top + "/files"; os.mkdir(d)
+top = folder("bcache-"); d = top + "/files"; os.mkdir(d)
 env = {**os.environ, "XDG_CACHE_HOME": top + "/cache"}; cache = top + "/cache/bclones/hashes"
 def scan(*a, cwd=d):
     p = subprocess.run([B, "group", *([] if "--no-cache" in a else ["--cache"]), "-f", "json", "-A", "-.", *([x for x in a if x != "--no-cache"] or ["."])], cwd=cwd, env=env, capture_output=True)
