@@ -1,7 +1,8 @@
 """`bclones folders` against a comparison made here. It also deletes the copies, in folders of its own, and looks at what is
 left and what that freed. usage: folders_test.py BCLONES [ROUNDS [FIRST]]"""
 import collections, json, os, random, shutil, socket, stat, subprocess as sp, sys, tempfile
-B = os.path.abspath(sys.argv[1]); T = tempfile.mkdtemp(prefix="bfolders-", dir=os.environ.get("AT", "/dev/shm")); fails = 0; seen = collections.Counter()
+from system import ODD, copy, folder
+B = os.path.abspath(sys.argv[1]); T = folder("bfolders-"); fails = 0; seen = collections.Counter()
 env = {**os.environ, "HOME": T + "/home", "XDG_CACHE_HOME": ""}; os.mkdir(T + "/home")
 def ok(c, what):
     global fails
@@ -27,7 +28,7 @@ def own(p):
     for b, _, fs in os.walk(p):
         for f in fs: s = os.lstat(f"{b}/{f}"); names[s.st_ino] += 1; st[s.st_ino] = s
     return sum(s.st_blocks * 512 for i, s in st.items() if stat.S_ISREG(s.st_mode) and s.st_nlink == names[i])
-NAMES = ["a", "b", "ab", "src", ".h", "x y", "ü", "new\nline", os.fsdecode(b"\xff\xfe"), "node_modules", ".git", "site-packages"]
+NAMES = ["a", "b", "ab", "src", ".h", "x y", "ü", "new\nline", ODD, "node_modules", ".git", "site-packages"]
 def make(d, r, deep=0):
     os.makedirs(d, exist_ok=True)
     for _ in range(r.randint(0, 5) if deep else 7):
@@ -44,8 +45,8 @@ def shake(d, r):
         ds = all_dirs(d); a, to = r.choice(ds), r.choice(ds); t = f"{to}/{r.choice(NAMES)}{r.choice(['', '1', '2'])}"
         if os.path.lexists(t) or (t + "/").startswith(a + "/"): continue
         k = r.random()
-        if k < .7: sp.run(["cp", "-a", a, t], check=True)
-        else: sp.run(["cp", "-al", a, t], check=True); seen["linked"] += 1
+        if k < .7: copy(a, t)
+        else: copy(a, t, True); seen["linked"] += 1
         fs = all_files(t); k = r.random()
         if k < .12 and fs:
             f = r.choice(fs); b = bytearray(open(f, "rb").read())

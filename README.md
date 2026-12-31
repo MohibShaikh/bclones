@@ -31,7 +31,7 @@ The preview is from my laptop, with other names. The Next.js bars in the graph a
 - **A write in place reaches every project that shares the file.** npm, pnpm, Yarn, bun, pip, uv and PDM replace files, so installs are safe. Poetry writes over them, so `save` leaves environments alone that have packages from Poetry. Don't start to use Poetry in one that shares. Some install scripts rewrite files, some packages write into their own files while they run, and so can you in an editor. Run `bclones undo` before you edit packages by hand.
 - **Don't share projects that shouldn't trust each other.** Code in a container with one project mounted could change the packages of the others.
 - **A shared file has one modification time and one set of permissions.** So some files get another date, which build caches and backups may notice, and a `chmod` reaches all projects. Python compiles such modules again at the next start, and at every start if it can't write to the environment.
-- **Stop dev servers and installs first.** A program that has a file open goes on with the old one, and what it writes there is lost.
+- **Stop dev servers and installs first.** `save` leaves a file alone if a program has it open for writing. macOS doesn't tell bclones about that, so what such a program writes there later is lost.
 - **`undo` needs the freed space again.** It takes back the last save, and then the one before. Files that an install replaced meanwhile stay as they are.
 - **`save` leaves some things alone:** JavaScript projects that patch their packages, repositories with their packages in git, the stores and caches of package managers, tool caches, build outputs such as `.next`, a Python that isn't a virtual environment, environments that Poetry filled, the files in `site-packages` that Python's own tools rewrite, such as `.pth` files and `_virtualenv.py`, and files whose owner, permissions or labels differ. It lists the patched projects, those in git and the build outputs, and says how much more is there twice but has to stay. It doesn't look into caches at all, so `waste` can count more. It can't tell whether you edited a Python package by hand. Only files that are still equal get shared. It also stops on overlay file systems, as in container images, where sharing costs space.
 
@@ -65,7 +65,7 @@ You say what goes and what stays. `old-backup` only goes if everything in it is 
 
 There is no trash folder that keeps using the space. The undo log knows where each file still exists, and `undo` makes it again from there, with its name, date, permissions and hard links. For that, the files that you kept have to be unchanged. bclones checks this, and never brings back a file with other content. If something can't come back, it says so and keeps the log.
 
-Before a file goes, bclones compares every byte with the one that stays, waits until that one is on the disk, and writes the undo log.
+Before a file goes, bclones compares every byte with the one that stays, waits until that one is on the disk, and writes the undo log. On Linux, a file that a program has open for writing stays, and no program can start to write to one while it goes, if you own the file and its file system can do that. Elsewhere, such as on a Mac, bclones reads the file once more after it moved it aside.
 
 ## Duplicates of any kind
 
@@ -95,23 +95,30 @@ With `--cache`, a folder that was scanned before takes a fraction of the time. A
 
 ## Install
 
-Linux with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35), on x86-64 from Intel Haswell or AMD Zen on, or on 64-bit ARM with a 64-bit system, such as a Raspberry Pi 3 or newer. Not for macOS or Alpine.
+- Linux with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35), on x86-64 from Intel Haswell or AMD Zen on, or on 64-bit ARM with a 64-bit system, such as a Raspberry Pi 3 or newer. Not for Alpine.
+- macOS 15 or newer on Apple silicon. Not for Macs with Intel.
 
 ```sh
-f=bclones-0.4.0-linux-$(uname -m | sed s/aarch64/arm64/)
-curl -fLO https://github.com/MohibShaikh/bclones/releases/download/v0.4.0/$f.tar.gz
-curl -fLO https://github.com/MohibShaikh/bclones/releases/download/v0.4.0/$f.tar.gz.sha256
-sha256sum -c $f.tar.gz.sha256 && tar xzf $f.tar.gz &&
-  install -D $f/bclones ~/.local/bin/bclones
+f=bclones-0.5.0-$(uname -sm | sed 's/Linux /linux-/; s/Darwin /macos-/; s/aarch64/arm64/')
+curl -fLO https://github.com/MohibShaikh/bclones/releases/download/v0.5.0/$f.tar.gz
+curl -fLO https://github.com/MohibShaikh/bclones/releases/download/v0.5.0/$f.tar.gz.sha256
+shasum -a 256 -c $f.tar.gz.sha256 && tar xzf $f.tar.gz &&
+  mkdir -p ~/.local/bin && install $f/bclones ~/.local/bin/bclones
 ```
+
+If your shell doesn't find it then, add `~/.local/bin` to your `PATH`. Download it with `curl` on a Mac. A browser marks the file, and macOS refuses to start it, because it isn't signed by Apple.
 
 For Claude Code, if you use it: `mkdir -p ~/.claude/skills && cp -r $f/skills/bclones ~/.claude/skills/`
 
+## On a Mac
+
+pnpm, bun, uv and the Finder can copy files on a Mac so that the copies share their space until you edit one. Such a file frees nothing, so `save`, `waste`, `delete` and `folders` count it as 0 bytes, and `save` doesn't link it. `group` counts it in full, as fclones does. Files with another access list, tag or Finder flag count as different. `save` needs APFS, and `delete` needs APFS or HFS+. On other disks, such as USB sticks with ExFAT, they report errors and change nothing.
+
 ## Build and test
 
-`./build.sh` needs Blood 0.0.22, clang 16 or newer and lld. `./dev.sh ./build.sh` does it in a Docker container instead, and `ARM64=1 ./dev.sh ./build.sh arm64` builds for ARM. The build itself needs an x86-64 computer.
+`./build.sh` needs Blood 0.0.22, clang 16 or newer and lld, or on a Mac the Xcode Command Line Tools. `./dev.sh ./build.sh` does it in a Docker container instead, and `ARM64=1 ./dev.sh ./build.sh arm64` builds for ARM. The build itself needs an x86-64 computer.
 
-`tools/test.sh path/to/fclones` compares bclones with fclones 0.35.0 on thousands of random ignore files, and on hundreds of random folders with random options and git settings. It also checks that `group`, `folders` and `waste` write nothing, deletes the copies that `folders` finds in random folders and looks at what is left, and tries to make `save`, `delete` and `undo` lose something: it kills them at every step, cuts the power of a virtual computer, damages their logs, fills the disk, and changes files at the worst moment. It needs python3, cc, git, strace and docker. GitHub runs all of it for every change, on x86-64 and on a real ARM server, there without the power cuts. `tools/arm64_test.sh` runs part of it on the ARM program in an emulator.
+`tools/test.sh path/to/fclones` compares bclones with fclones 0.35.0 on thousands of random ignore files, and on hundreds of random folders with random options and git settings. It also checks that `group`, `folders` and `waste` write nothing, deletes the copies that `folders` finds in random folders and looks at what is left, and tries to make `save`, `delete` and `undo` lose something: it kills them at every step, cuts the power of a virtual computer, damages their logs, fills the disk, and changes files at the worst moment. It needs python3, cc, git, strace and docker. GitHub runs all of it for every change on x86-64. On a real ARM server it leaves out the power cuts, and on a Mac also the full disk and the tests as root. `tools/arm64_test.sh` runs part of it on the ARM program in an emulator.
 
 Blood is pre-alpha, so start with one folder. If a report looks wrong, please open an issue.
 

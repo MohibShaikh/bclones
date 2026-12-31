@@ -129,6 +129,45 @@ pub fn warn(mut out: std.bytes.Bytes, what: str, path: [u8], code: i32) {
 /// What a scan asks about a file: `STATX_LITE` with both times.
 pub const STAT_MASK: u32 = std.os.STATX_LITE_MTIME | 128u32 | 2u32 | 8u32 | 16u32
 
+/// Asks about the name `buf[off..off + len]` in `dir`, which ends in a zero byte. Only Linux has statx.
+/// Elsewhere the answer has all times and no number of the mount.
+pub fn stat_in(dir: std.os.DirFd, buf: std.bytes.Bytes, off: u64, len: u64, flags: i32, mask: u32, mut stx: std.os.StatxBuf) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.linux() { dir.statx_in(buf, off, len, flags, mask, mut stx)?; return }
+    let s: std.sys.CStat = std.sys.zero_stat()
+    dir.fstatat_in(buf, off, len, mut s, flags)?
+    from_stat(s, mut stx)
+}
+
+/// The same about an open folder.
+pub fn stat_self(dir: std.os.DirFd, mask: u32, mut stx: std.os.StatxBuf) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.linux() { dir.borrow_dir().statx_self(mask, mut stx)?; return }
+    let s: std.sys.CStat = std.sys.zero_stat()
+    let _ = std.os.Libc.fstat(dir.raw_fd(), mut s)?
+    from_stat(s, mut stx)
+}
+
+priv fn from_stat(s: std.sys.CStat, mut stx: std.os.StatxBuf) {
+    let dev: u64 = std.sys.stat_dev(s)
+    stx.dev_major = (dev >> 32u64).to_u32()
+    stx.dev_minor = (dev & 0xffff_ffffu64).to_u32()
+    stx.ino = std.sys.stat_ino(s)
+    stx.mode = std.sys.stat_mode(s)
+    stx.nlink = std.sys.stat_nlink(s).to_u32()
+    stx.uid = std.sys.stat_uid(s)
+    stx.gid = std.sys.stat_gid(s)
+    stx.size = std.sys.stat_size(s).to_u64()
+    stx.blocks = std.sys.stat_blocks(s).to_u64()
+    let m: std.os.Timespec = std.sys.stat_mtime(s)
+    stx.mtime_sec = m.sec
+    stx.mtime_nsec = m.nsec.to_u32()
+    let c: std.os.Timespec = std.sys.stat_ctime(s)
+    stx.ctime_sec = c.sec
+    stx.ctime_nsec = c.nsec.to_u32()
+    let b: std.os.Timespec = std.sys.stat_birth(s) ?? std.os.Timespec { sec: 0i64, nsec: 0i64 }
+    stx.btime_sec = b.sec
+    stx.btime_nsec = b.nsec.to_u32()
+}
+
 /// Asks statx for the number of the mount, which lands in the first spare field.
 pub const MOUNT_MASK: u32 = 4096u32
 
@@ -463,7 +502,7 @@ priv fn scan_dir(cfg: ScanCfg, want: Wanted, move job: Job, worker: u32, mut sc:
         let dir: std.os.DirFd = std.os.DirFd.open_dir_bytes(job.path.view_of())?
         defer std.os.DirFd.close_quiet(move dir)
         if cfg.one_fs {
-            dir.borrow_dir().statx_self(STAT_MASK | MOUNT_MASK, mut sc.stx)?
+            stat_self(dir, STAT_MASK | MOUNT_MASK, mut sc.stx)?
             if stx_dev(sc.stx) != job.dev || ((cfg.packages || cfg.tree) && sc.stx.spare[0u64] != job.mount) { return 0u64 }
             if cfg.tree { out.tree[dir_id.to_u64()].dev = job.dev; out.tree[dir_id.to_u64()].ino = sc.stx.ino }
         }
@@ -522,7 +561,9 @@ priv fn scan_dir(cfg: ScanCfg, want: Wanted, move job: Job, worker: u32, mut sc:
                 let at: u64 = out.names.len()
                 out.names.push_bytes(sc.names.view_range(a, e))
                 out.names.push_bytes(to)
-                out.links.push(Link { dir: dir_id, name: Span { off: at, len: e - a }, to: Span { off: at + e - a, len: to.len }, ino: it.ino })
+                // Not every system lists the numbers of links.
+                let ino: u64 = if std.os.linux() { it.ino } else { try { stat_in(dir, sc.names, a, e - a, STAT_FLAGS, STAT_MASK, mut sc.stx)?; sc.stx.ino } catch { std.os.Errno { .. } => 0u64 } }
+                out.links.push(Link { dir: dir_id, name: Span { off: at, len: e - a }, to: Span { off: at + e - a, len: to.len }, ino })
                 continue
             }
             if cfg.packages {
@@ -573,7 +614,7 @@ priv fn scan_dir(cfg: ScanCfg, want: Wanted, move job: Job, worker: u32, mut sc:
                 join_into(mut sc.path, job.path.view_of(), sc.names.view_range(a, e))
                 if !want.places_it(sc.path.view_of()) { continue }
             }
-            let bad: i32 = try { dir.statx_in(sc.names, a, e - a, STAT_FLAGS, STAT_MASK, mut sc.stx)?; 0i32 } catch { std.os.Errno { code } => code }
+            let bad: i32 = try { stat_in(dir, sc.names, a, e - a, STAT_FLAGS, STAT_MASK, mut sc.stx)?; 0i32 } catch { std.os.Errno { code } => code }
             if bad != 0i32 {
                 join_into(mut sc.path, job.path.view_of(), sc.names.view_range(a, e))
                 warn(mut out.warnings, "can't read", sc.path.view_of(), bad)
@@ -588,6 +629,7 @@ priv fn scan_dir(cfg: ScanCfg, want: Wanted, move job: Job, worker: u32, mut sc:
                 out.dirs.push(Span { off: out.dir_bytes.len(), len: full })
                 out.dir_bytes.push_bytes(job.path.view_of())
             }
+            if (cfg.packages || cfg.tree) && !std.os.linux() && Sys.is_clone(dir.raw_fd(), sc.names.view_range(a, e + 1u64)) != 0i32 { sc.stx.blocks = 0u64 }
             let off: u64 = out.names.len()
             out.names.push_bytes(sc.names.view_range(a, e))
             out.files.push(FileRec { size: sc.stx.size, dev: stx_dev(sc.stx), ino: sc.stx.ino, name_off: off, name_len: it.len, dir: dir_id, worker, root: job.root, mtime: stx_mtime(sc.stx), ctime: stx_ctime(sc.stx), nlink: sc.stx.nlink, blocks: sc.stx.blocks, uid: sc.stx.uid, gid: sc.stx.gid, mode: sc.stx.mode })
@@ -625,6 +667,9 @@ priv fn scan_worker(cfg: ScanCfg, want: Wanted, worker: u32, ch: std.sync.Channe
     }
     out
 }
+
+/// As many of `threads` as can work with `open` files: each has up to four.
+pub fn fit(threads: u64, open: u64) -> u64 { std.num.clamp((std.num.max(open, 12u64) - 8u64) / 4u64, 1u64, threads) }
 
 pub fn scan(cfg: ScanCfg, want: Wanted, move roots: Vec<Job>, threads: u64) -> Vec<ScanOut>
     needs { std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, Sys }

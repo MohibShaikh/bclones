@@ -1,9 +1,10 @@
 """Random folders, ignore files and options: bclones and fclones must find the same groups, and
 `fclones remove` must want to delete the same files. usage: fuzz.py BCLONES FCLONES [SECONDS] [SEED]"""
-import json, os, random, shutil, subprocess as sp, sys, tempfile, time
+import json, os, random, re, shutil, subprocess as sp, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
+from system import MAC, folder
 B, F = map(os.path.abspath, sys.argv[1:3]); secs = float(sys.argv[3]) if len(sys.argv) > 3 else 40; seed = int(sys.argv[4]) if len(sys.argv) > 4 else random.randrange(10**6)
-T = tempfile.mkdtemp(prefix="bfuzz-", dir="/dev/shm"); os.environ["PATH"] = os.path.dirname(F) + ":" + os.environ["PATH"]
+T = folder("bfuzz-"); os.environ["PATH"] = os.path.dirname(F) + ":" + os.environ["PATH"]
 os.environ.update(HOME=T, XDG_CONFIG_HOME=T + "/cfg", XDG_CACHE_HOME=T + "/cache")
 NAMES = ["a", "b", "ab", "keep", "a.log", "b.log", "x y", "ü.log", ".h", "A", "node_modules", "build", "a[1]", "(a)", "-d", "a.b.c", "keep.log", "#x", "!y"]
 def glob(r):
@@ -14,7 +15,7 @@ def glob(r):
 def easy(r):
     """A pattern for paths that bclones reads itself."""
     atom = lambda: r.choice(["a", "b", "ab", "keep", "*", "?", "**", ".log", "*.log", "{a,b}", "{a,keep,}", "build", ".", "x y", "ü", "A", "\\*", "?b", "a.b.c", "-d", "#x", "*o*", "\\(a\\)", "a\\[1\\]", "node_*"])
-    return r.choice(["", "", "**/", "**/", "./", "/", "/dev/shm/**/", "/dev/*/*/*/"]) + "/".join("".join(atom() for _ in range(r.choice([1, 1, 1, 2]))) for _ in range(r.choice([1, 1, 2, 3]))) + r.choice(["", "", "", "/", "/**", "/*", "*", "**"])
+    return r.choice(["", "", "**/", "**/", "./", "/", os.path.dirname(T) + "/**/", re.sub("[^/]+", "*", T).replace("*", T.split("/")[1], 1) + "/*/"]) + "/".join("".join(atom() for _ in range(r.choice([1, 1, 1, 2]))) for _ in range(r.choice([1, 1, 2, 3]))) + r.choice(["", "", "", "/", "/**", "/*", "*", "**"])
 def ignore(r):
     atom = lambda: r.choice(["a", "b", "ab", "keep", "*.log", "a.log", "build", "a*", "?", "[ab]", ".h", "*", "**", "x y", "node_modules", "keep.log", "\\#x", "\\!y", "A", "a.b.c", "a[1]"])
     lines = []
@@ -27,6 +28,7 @@ def tree(r, d, depth=0):
     os.makedirs(d, exist_ok=True)
     for n in r.sample(NAMES, r.randint(2, 7)):
         p = d + "/" + n
+        if MAC and os.path.lexists(p): continue  # "a" and "A" are one name there.
         if depth < 3 and r.random() < .45: tree(r, p, depth + 1)
         else:
             with open(p, "wb") as f: f.write(r.choice([b"one", b"two", b"x" * 5000, b"x" * 5000, b"y" * 20000, b""]))
